@@ -1,12 +1,22 @@
 /**
  * 勤怠管理システム - 設定ファイル
+ *
+ * 注意: Apps Script では全ファイルが同じグローバルスコープを共有する。
+ * 名前が「_」で終わらない関数はブラウザから google.script.run で呼び出せてしまうため、
+ * 内部関数は必ず「_」で終わる名前にすること（公開 API は Api.js に集約）。
+ * また、トップレベルで他ファイルの定数を参照しないこと（ファイルの読み込み順に依存するため）。
  */
 
-// スプレッドシートID（直接指定）
-var SPREADSHEET_ID = '1NcrXn7LTdYgx2LiGjSDmNvXMggO1GI0wsAB3sftrh5k';
+// タイムゾーン（スプレッドシートのタイムゾーンが取得できない場合の既定値）
+const DEFAULT_TIMEZONE = 'Asia/Tokyo';
+
+// スクリプトプロパティのキー
+const SCRIPT_PROPERTY_KEYS = {
+  SPREADSHEET_ID: 'SPREADSHEET_ID'
+};
 
 // シート名定義
-var SHEET_NAMES = {
+const SHEET_NAMES = {
   EMPLOYEES: '従業員マスタ',
   WORK_PATTERNS: '勤務形態マスタ',
   LEAVE_TYPES: '休暇種類マスタ',
@@ -17,11 +27,25 @@ var SHEET_NAMES = {
   LEAVE_BALANCE: '休暇残数',
   MONTHLY_SUMMARY: '月次集計',
   SETTINGS: '設定',
-  DOCUMENTS: 'ドキュメント'
+  DOCUMENTS: 'ドキュメント',
+  // 以下は initialSetup() で自動作成される
+  CREDENTIALS: '認証情報',
+  AUDIT_LOG: '勤怠修正履歴'
+};
+
+// 自動作成シートのヘッダー
+const SHEET_HEADERS = {
+  CREDENTIALS: ['社員ID', 'ソルト', 'パスワードハッシュ', '更新日時', '要変更'],
+  AUDIT_LOG: ['日時', '記録ID', '対象社員ID', '対象日', '修正者ID', '項目', '修正前', '修正後', '理由'],
+  MONTHLY_SUMMARY: [
+    '社員ID', '年月', '出勤日数', '所定労働時間', '実労働時間', '所定外残業時間', '深夜労働時間',
+    '休日労働時間', '有給取得日数', '欠勤日数', '遅刻回数', '早退回数', '36協定ステータス',
+    '年間法定時間外', '更新日時', '月間法定時間外', '月間法定休日労働'
+  ]
 };
 
 // 列インデックス定義（0始まり）
-var COLUMNS = {
+const COLUMNS = {
   EMPLOYEES: {
     ID: 0,
     NAME: 1,
@@ -44,6 +68,30 @@ var COLUMNS = {
     IS_FLEX: 6,
     CORE_START: 7,
     CORE_END: 8,
+    NOTE: 9
+  },
+  LEAVE_TYPES: {
+    ID: 0,
+    NAME: 1,
+    IS_PAID: 2,
+    ANNUAL_DAYS: 3,
+    CAN_CARRY_OVER: 4,
+    MAX_CARRY_OVER: 5,
+    ALLOW_HALF_DAY: 6,
+    ALLOW_HOURLY: 7,
+    ADVANCE_NOTICE: 8,
+    NOTE: 9
+  },
+  AGREEMENT_36: {
+    ID: 0,
+    NAME: 1,
+    MONTHLY_LIMIT: 2,
+    YEARLY_LIMIT: 3,
+    SPECIAL_MONTHLY_LIMIT: 4,
+    SPECIAL_YEARLY_LIMIT: 5,
+    SPECIAL_MONTH_COUNT: 6,
+    WARNING_THRESHOLD: 7,
+    DEPARTMENT: 8,
     NOTE: 9
   },
   ATTENDANCE: {
@@ -89,11 +137,22 @@ var COLUMNS = {
     USED: 5,
     REMAINING: 6,
     UPDATED_AT: 7
+  },
+  MONTHLY_SUMMARY: {
+    EMPLOYEE_ID: 0,
+    YEAR_MONTH: 1
+  },
+  CREDENTIALS: {
+    EMPLOYEE_ID: 0,
+    SALT: 1,
+    HASH: 2,
+    UPDATED_AT: 3,
+    MUST_CHANGE: 4
   }
 };
 
 // ステータス定義
-var STATUS = {
+const STATUS = {
   LEAVE_REQUEST: {
     PENDING: '申請中',
     APPROVED: '承認',
@@ -112,8 +171,15 @@ var STATUS = {
   }
 };
 
+// 権限
+const ROLES = {
+  ADMIN: 'admin',
+  MANAGER: 'manager',
+  USER: 'user'
+};
+
 // 勤務区分
-var WORK_TYPES = {
+const WORK_TYPES = {
   NORMAL: '通常',
   HOLIDAY_WORK: '休日出勤',
   SUBSTITUTE: '代休',
@@ -121,56 +187,33 @@ var WORK_TYPES = {
 };
 
 // 取得単位
-var LEAVE_UNITS = {
+const LEAVE_UNITS = {
   FULL_DAY: '全日',
   AM: '午前',
   PM: '午後',
   HOURLY: '時間'
 };
 
-/**
- * スプレッドシートを取得
- */
-function getSpreadsheet() {
-  return SpreadsheetApp.openById(SPREADSHEET_ID);
-}
-
-/**
- * システム設定を取得
- */
-function getSystemSettings() {
-  var ss = getSpreadsheet();
-  var sheet = ss.getSheetByName(SHEET_NAMES.SETTINGS);
-  
-  if (!sheet) {
-    return {};
-  }
-  
-  var data = sheet.getDataRange().getValues();
-  var settings = {};
-  
-  for (var i = 1; i < data.length; i++) {
-    if (data[i][0]) {
-      settings[data[i][0]] = data[i][1];
-    }
-  }
-  
-  return settings;
-}
-
-/**
- * 設定値を取得
- */
-function getSetting(key, defaultValue) {
-  if (defaultValue === undefined) {
-    defaultValue = null;
-  }
-  
-  var settings = getSystemSettings();
-  
-  if (settings[key] !== undefined && settings[key] !== null && settings[key] !== '') {
-    return settings[key];
-  }
-  
-  return defaultValue;
-}
+// 「設定」シートのキーと既定値
+const SETTING_DEFAULTS = {
+  FISCAL_YEAR_START: 4,              // 年度開始月
+  AGREEMENT_36_START_MONTH: '',      // 36協定の対象期間の開始月（空なら年度開始月）
+  LEGAL_HOLIDAY_WEEKDAY: 0,          // 法定休日の曜日（0=日曜 … 6=土曜）
+  WEEK_START_DAY: 0,                 // 週の起算曜日（就業規則の定め。0=日曜）
+  NIGHT_WORK_START: '22:00',
+  NIGHT_WORK_END: '05:00',
+  // 日次の残業端数処理: 'なし'（分単位）または '切り上げ'。
+  // 日ごとの切り捨て・四捨五入は賃金全額払いの原則に反するため受け付けない（'なし' 扱い）。
+  OVERTIME_ROUND: 'なし',
+  OVERTIME_UNIT: 15,
+  // 月次の残業端数処理: 'なし' または '30分単位'（1時間未満の端数を30分未満切り捨て・30分以上切り上げ）
+  OVERTIME_MONTHLY_ROUND: 'なし',
+  LATE_THRESHOLD: 0,                 // 遅刻判定の猶予（分）
+  EARLY_LEAVE_THRESHOLD: 0,          // 早退判定の猶予（分）
+  MAX_SHIFT_HOURS: 24,               // 日付をまたぐ退勤打刻を受け付ける最大勤務時間
+  PAID_LEAVE_TYPE_ID: 'LEAVE001',    // 年次有給休暇の休暇種類ID
+  ABSENCE_LEAVE_TYPE_ID: 'LEAVE010', // 欠勤の休暇種類ID
+  NOTIFICATION_EMAIL: '',            // 管理者への通知先（カンマ区切り可）
+  ALLOW_IFRAME_EMBED: 'いいえ',       // Googleサイト等への埋め込みを許可する場合は「はい」
+  LEAVE_OBLIGATION_ALERT_MONTHS: 3   // 年5日取得義務の期限が何か月前になったら通知するか
+};

@@ -2,197 +2,150 @@
  * 勤怠管理システム - 従業員サービス
  */
 
-/**
- * 全従業員を取得
- */
-function getAllEmployees() {
-  const data = getSheetData(SHEET_NAMES.EMPLOYEES);
-  return data.map(row => rowToEmployee(row));
-}
-
-/**
- * 在籍中の従業員を取得
- */
-function getActiveEmployees() {
-  return getAllEmployees().filter(emp => emp.status === STATUS.EMPLOYEE.ACTIVE);
-}
-
-/**
- * 社員IDで従業員を取得
- */
-function getEmployeeById(employeeId) {
-  const employees = getAllEmployees();
-  return employees.find(emp => emp.id === employeeId) || null;
-}
-
-/**
- * メールアドレスで従業員を取得
- */
-function getEmployeeByEmail(email) {
-  const employees = getAllEmployees();
-  return employees.find(emp => emp.email === email) || null;
-}
-
-/**
- * 部署で従業員を取得
- */
-function getEmployeesByDepartment(department) {
-  return getActiveEmployees().filter(emp => emp.department === department);
-}
-
-/**
- * 上長IDで部下を取得
- */
-function getSubordinates(managerId) {
-  return getActiveEmployees().filter(emp => emp.managerId === managerId);
-}
-
-/**
- * 行データを従業員オブジェクトに変換
- */
-function rowToEmployee(row) {
-  var cols = COLUMNS.EMPLOYEES;
-  var hireDate = row[cols.HIRE_DATE];
-  
-  // Dateオブジェクトを文字列に変換
-  if (hireDate instanceof Date) {
-    hireDate = formatDate(hireDate);
-  }
-  
+function rowToEmployee_(row) {
+  const cols = COLUMNS.EMPLOYEES;
   return {
-    id: row[cols.ID],
-    name: row[cols.NAME],
-    email: row[cols.EMAIL],
-    department: row[cols.DEPARTMENT],
-    position: row[cols.POSITION],
-    workPatternId: row[cols.WORK_PATTERN_ID],
-    hireDate: hireDate,
-    managerId: row[cols.MANAGER_ID],
-    role: row[cols.ROLE],
-    status: row[cols.STATUS]
+    id: normalizeId_(row[cols.ID]),
+    name: String(row[cols.NAME] || ''),
+    email: String(row[cols.EMAIL] || '').trim().toLowerCase(),
+    department: String(row[cols.DEPARTMENT] || ''),
+    position: String(row[cols.POSITION] || ''),
+    workPatternId: normalizeId_(row[cols.WORK_PATTERN_ID]),
+    hireDate: toYmd_(row[cols.HIRE_DATE]),
+    managerId: normalizeId_(row[cols.MANAGER_ID]),
+    role: String(row[cols.ROLE] || ROLES.USER).trim(),
+    status: String(row[cols.STATUS] || '').trim()
   };
 }
 
+/** 全従業員 */
+function getAllEmployees_() {
+  return memo_('derived:employees', function() {
+    return getSheetRecords_(SHEET_NAMES.EMPLOYEES).map(function(record) {
+      return rowToEmployee_(record.row);
+    });
+  });
+}
 
-/**
- * 勤務形態を取得
- */
-function getWorkPattern(workPatternId) {
-  const data = getSheetData(SHEET_NAMES.WORK_PATTERNS);
+function getEmployeeMap_() {
+  return memo_('derived:employee-map', function() {
+    const map = {};
+    getAllEmployees_().forEach(function(emp) {
+      if (emp.id && !map[emp.id]) map[emp.id] = emp;
+    });
+    return map;
+  });
+}
+
+function isActiveEmployee_(employee) {
+  return !!employee && employee.status === STATUS.EMPLOYEE.ACTIVE;
+}
+
+function getActiveEmployees_() {
+  return getAllEmployees_().filter(isActiveEmployee_);
+}
+
+function getEmployeeById_(employeeId) {
+  return getEmployeeMap_()[normalizeId_(employeeId)] || null;
+}
+
+function getEmployeeByEmail_(email) {
+  const target = String(email || '').trim().toLowerCase();
+  if (!target) return null;
+  return getAllEmployees_().filter(function(emp) { return emp.email === target; })[0] || null;
+}
+
+function getSubordinates_(managerId) {
+  return getActiveEmployees_().filter(function(emp) { return sameId_(emp.managerId, managerId); });
+}
+
+/** ブラウザに返してよい従業員情報 */
+function toPublicEmployee_(employee, includeContact) {
+  if (!employee) return null;
+  const result = {
+    id: employee.id,
+    name: employee.name,
+    department: employee.department,
+    position: employee.position,
+    workPatternId: employee.workPatternId,
+    role: employee.role,
+    status: employee.status
+  };
+  if (includeContact) {
+    result.email = employee.email;
+    result.hireDate = employee.hireDate;
+    result.managerId = employee.managerId;
+  }
+  return result;
+}
+
+// ========================================
+// 勤務形態
+// ========================================
+
+function rowToWorkPattern_(row) {
   const cols = COLUMNS.WORK_PATTERNS;
-  
-  for (const row of data) {
-    if (row[cols.ID] === workPatternId) {
-      return {
-        id: row[cols.ID],
-        name: row[cols.NAME],
-        startTime: row[cols.START_TIME],
-        endTime: row[cols.END_TIME],
-        breakMinutes: row[cols.BREAK_MINUTES],
-        scheduledHours: row[cols.SCHEDULED_HOURS],
-        isFlex: row[cols.IS_FLEX] === 'あり',
-        coreStart: row[cols.CORE_START],
-        coreEnd: row[cols.CORE_END],
-        note: row[cols.NOTE]
-      };
-    }
-  }
-  return null;
+  const scheduledMinutes = toDurationMinutes_(row[cols.SCHEDULED_HOURS], LEGAL_DAILY_LIMIT_MINUTES);
+  return {
+    id: normalizeId_(row[cols.ID]),
+    name: String(row[cols.NAME] || ''),
+    startTime: toHm_(row[cols.START_TIME]),
+    endTime: toHm_(row[cols.END_TIME]),
+    breakMinutes: toNumber_(row[cols.BREAK_MINUTES], 60),
+    scheduledMinutes: scheduledMinutes,
+    scheduledHours: formatHm_(scheduledMinutes),
+    isFlex: isYes_(row[cols.IS_FLEX]),
+    coreStart: toHm_(row[cols.CORE_START]),
+    coreEnd: toHm_(row[cols.CORE_END]),
+    note: String(row[cols.NOTE] || '')
+  };
 }
 
-/**
- * 全勤務形態を取得
- */
-function getAllWorkPatterns() {
-  const data = getSheetData(SHEET_NAMES.WORK_PATTERNS);
-  const cols = COLUMNS.WORK_PATTERNS;
-  
-  return data.map(row => ({
-    id: row[cols.ID],
-    name: row[cols.NAME],
-    startTime: formatTime(row[cols.START_TIME]),
-    endTime: formatTime(row[cols.END_TIME]),
-    breakMinutes: row[cols.BREAK_MINUTES],
-    scheduledHours: row[cols.SCHEDULED_HOURS],
-    isFlex: row[cols.IS_FLEX] === 'あり',
-    coreStart: formatTime(row[cols.CORE_START]),
-    coreEnd: formatTime(row[cols.CORE_END]),
-    note: row[cols.NOTE]
-  }));
+function getAllWorkPatterns_() {
+  return memo_('derived:work-patterns', function() {
+    return getSheetRecords_(SHEET_NAMES.WORK_PATTERNS, true).map(function(record) {
+      return rowToWorkPattern_(record.row);
+    });
+  });
 }
 
-/**
- * 従業員の勤続年数を計算
- */
-function calculateYearsOfService(employeeId, asOfDate = null) {
-  const employee = getEmployeeById(employeeId);
-  if (!employee || !employee.hireDate) return 0;
-  
-  const hireDate = new Date(employee.hireDate);
-  const targetDate = asOfDate ? new Date(asOfDate) : new Date();
-  
-  let years = targetDate.getFullYear() - hireDate.getFullYear();
-  const monthDiff = targetDate.getMonth() - hireDate.getMonth();
-  
-  if (monthDiff < 0 || (monthDiff === 0 && targetDate.getDate() < hireDate.getDate())) {
-    years--;
-  }
-  
-  return Math.max(0, years);
+function getWorkPattern_(workPatternId) {
+  return getAllWorkPatterns_().filter(function(p) { return sameId_(p.id, workPatternId); })[0] || null;
 }
 
-/**
- * 有給休暇の法定付与日数を計算
- */
-function calculateLegalPaidLeaveDays(yearsOfService) {
-  // 労働基準法に基づく付与日数
-  const table = [
-    { years: 0.5, days: 10 },
-    { years: 1.5, days: 11 },
-    { years: 2.5, days: 12 },
-    { years: 3.5, days: 14 },
-    { years: 4.5, days: 16 },
-    { years: 5.5, days: 18 },
-    { years: 6.5, days: 20 }
-  ];
-  
-  for (let i = table.length - 1; i >= 0; i--) {
-    if (yearsOfService >= table[i].years) {
-      return table[i].days;
-    }
-  }
-  return 0;
+/** 従業員の1日の所定労働時間（分） */
+function getScheduledMinutes_(employee) {
+  const pattern = employee ? getWorkPattern_(employee.workPatternId) : null;
+  return pattern && pattern.scheduledMinutes > 0 ? pattern.scheduledMinutes : LEGAL_DAILY_LIMIT_MINUTES;
 }
 
-/**
- * 従業員の権限チェック
- */
-function hasPermission(employeeId, requiredRole) {
-  const employee = getEmployeeById(employeeId);
+// ========================================
+// 権限
+// ========================================
+
+const ROLE_LEVELS_ = { admin: 3, manager: 2, user: 1 };
+
+function hasRole_(employee, requiredRole) {
   if (!employee) return false;
-  
-  const roleHierarchy = {
-    'admin': 3,
-    'manager': 2,
-    'user': 1
-  };
-  
-  const userLevel = roleHierarchy[employee.role] || 0;
-  const requiredLevel = roleHierarchy[requiredRole] || 0;
-  
-  return userLevel >= requiredLevel;
+  return (ROLE_LEVELS_[employee.role] || 0) >= (ROLE_LEVELS_[requiredRole] || 0);
 }
 
-/**
- * 承認権限チェック（申請者の上長かどうか）
- */
-function canApprove(approverId, applicantId) {
-  // 管理者は全員承認可能
-  if (hasPermission(approverId, 'admin')) return true;
-  
-  // 申請者の上長かチェック
-  const applicant = getEmployeeById(applicantId);
-  if (applicant && applicant.managerId === approverId) return true;
-  
-  return false;
+function isAdmin_(employee) {
+  return hasRole_(employee, ROLES.ADMIN);
+}
+
+/** approver が applicant の申請を承認できるか（管理者、または直属の上長） */
+function canApprove_(approver, applicantId) {
+  if (!approver) return false;
+  if (isAdmin_(approver)) return true;
+  if (!hasRole_(approver, ROLES.MANAGER)) return false;
+  const applicant = getEmployeeById_(applicantId);
+  return !!applicant && sameId_(applicant.managerId, approver.id);
+}
+
+/** viewer が target の勤怠を閲覧できるか（本人・管理者・直属の上長） */
+function canViewEmployee_(viewer, targetId) {
+  if (!viewer) return false;
+  if (sameId_(viewer.id, targetId)) return true;
+  return canApprove_(viewer, targetId);
 }

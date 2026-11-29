@@ -1,572 +1,365 @@
 /**
- * 勤怠管理システム - メイン処理
+ * 勤怠管理システム - エントリーポイント・バッチ処理
+ *
+ * 公開してよい（_ で終わらない）関数は次のものだけ:
+ * - doGet / doPost
+ * - Api.js の api* 関数
+ * - エディタ実行用: initialSetup, generateInitialPasswords（オーナーのみ実行可）
+ * - トリガー用: dailyCheck36Agreement, monthlyAggregation, dailyLeaveGrantCheck（トリガー／オーナーのみ実行可）
  */
 
-/**
- * Web UIを表示（メインエントリーポイント）
- */
+const TRIGGER_HANDLERS_ = ['dailyCheck36Agreement', 'monthlyAggregation', 'dailyLeaveGrantCheck'];
+const INCLUDABLE_FILES_ = ['css', 'javascript'];
+
+// ========================================
+// Web アプリ
+// ========================================
+
 function doGet(e) {
-  var template = HtmlService.createTemplateFromFile('index');
-  
-  // 初期データを取得してテンプレートに渡す
-  try {
-    var employees = getActiveEmployees() || [];
-    var workPatterns = getAllWorkPatterns() || [];
-    var leaveTypes = getAllLeaveTypes() || [];
-    
-    template.initialEmployees = JSON.stringify(employees);
-    template.initialWorkPatterns = JSON.stringify(workPatterns);
-    template.initialLeaveTypes = JSON.stringify(leaveTypes);
-  } catch (error) {
-    console.error('初期データ取得エラー:', error);
-    template.initialEmployees = '[]';
-    template.initialWorkPatterns = '[]';
-    template.initialLeaveTypes = '[]';
-  }
-  
-  return template.evaluate()
+  const output = HtmlService.createTemplateFromFile('index')
+    .evaluate()
     .setTitle('勤怠管理システム')
-    .setXFrameOptionsMode(HtmlService.XFrameOptionsMode.ALLOWALL);
+    .addMetaTag('viewport', 'width=device-width, initial-scale=1');
+
+  // 既定では他サイトへの埋め込み（クリックジャッキング）を許可しない
+  let allowEmbed = false;
+  try {
+    allowEmbed = isYes_(getSetting_('ALLOW_IFRAME_EMBED'));
+  } catch (err) {
+    console.error('設定の読み込みに失敗しました:', err);
+  }
+  if (allowEmbed) {
+    output.setXFrameOptionsMode(HtmlService.XFrameOptionsMode.ALLOWALL);
+  }
+  return output;
 }
 
-
-
-
 /**
- * POSTリクエスト処理
+ * POST API（外部端末からの打刻など）。
+ * body: {"action": "...", "token": "...", ...}
+ * token は apiLogin で取得したもの（Google 認証の場合は不要）。
  */
 function doPost(e) {
+  let result;
   try {
-    var data = JSON.parse(e.postData.contents);
-    var action = data.action;
-    
-    var result;
-    
-    switch (action) {
+    const data = JSON.parse(e && e.postData ? e.postData.contents : '{}');
+    const token = data.token;
+    switch (data.action) {
+      case 'login':
+        result = apiLogin(data.employeeId, data.password);
+        break;
       case 'clockIn':
-        result = clockIn(data.employeeId, data.punchMethod || 'Web', data.note || '');
+        result = apiClockIn(token, data.note);
         break;
-        
       case 'clockOut':
-        result = clockOut(data.employeeId, data.punchMethod || 'Web', data.note || '');
+        result = apiClockOut(token, data.note);
         break;
-        
       case 'createLeaveRequest':
-        result = createLeaveRequest(
-          data.employeeId,
-          data.leaveTypeId,
-          data.startDate,
-          data.endDate,
-          data.unit,
-          data.hours,
-          data.reason
-        );
+        result = apiCreateLeaveRequest(token, data);
         break;
-        
       case 'approveLeaveRequest':
-        result = approveLeaveRequest(data.requestId, data.approverId, data.comment || '');
+        result = apiApproveLeaveRequest(token, data.requestId, data.comment);
         break;
-        
       case 'rejectLeaveRequest':
-        result = rejectLeaveRequest(data.requestId, data.approverId, data.comment || '');
+        result = apiRejectLeaveRequest(token, data.requestId, data.comment);
         break;
-        
       case 'updateAttendance':
-        result = updateAttendanceManual(data);
+        result = apiUpdateAttendance(token, data);
         break;
-        
       default:
-        result = errorResponse('不明なアクションです', 'UNKNOWN_ACTION');
+        result = errorResponse_('不明なアクションです', 'UNKNOWN_ACTION');
     }
-    
-    return createJsonResponse(result);
-    
   } catch (error) {
-    console.error('API Error:', error);
-    return createJsonResponse(errorResponse(error.message, 'SERVER_ERROR'));
+    console.error('doPost error:', error);
+    result = errorResponse_('リクエストを処理できませんでした', 'BAD_REQUEST');
   }
+  return ContentService.createTextOutput(JSON.stringify(result)).setMimeType(ContentService.MimeType.JSON);
 }
 
-/**
- * HTMLファイルをインクルードするためのヘルパー関数
- */
-function include(filename) {
+/** テンプレートからのみ使う（index.html の <?!= include_('css') ?>） */
+function include_(filename) {
+  if (INCLUDABLE_FILES_.indexOf(filename) === -1) throw new Error('include できないファイルです: ' + filename);
   return HtmlService.createHtmlOutputFromFile(filename).getContent();
 }
 
-/**
- * ダッシュボードデータを取得
- */
-function getDashboardData(employeeId) {
-  try {
-    var employee = getEmployeeById(employeeId);
-    if (!employee) {
-      return null;
-    }
-    
-    var today = getToday();
-    var yearMonth = getYearMonth(today);
-    var fiscalYear = getFiscalYear(today);
-    
-    var todayStatus = getTodayAttendanceStatus(employeeId);
-    var leaveBalance = getAllLeaveBalances(employeeId, fiscalYear);
-    var overtime = getOvertimeSummary(employeeId);
-    var recentAttendance = getMonthlyAttendance(employeeId, yearMonth);
-    
-    var pendingRequests = [];
-    if (employee.role === 'admin' || employee.role === 'manager') {
-      pendingRequests = getPendingLeaveRequests(employeeId);
-    }
-    
-    return {
-      employee: {
-        id: employee.id,
-        name: employee.name,
-        department: employee.department,
-        position: employee.position,
-        role: employee.role
-      },
-      today: {
-        date: formatDate(today),
-        status: todayStatus,
-        isWorkingDay: isWorkingDay(today)
-      },
-      leaveBalance: leaveBalance,
-      overtime: overtime,
-      pendingRequests: pendingRequests,
-      recentAttendance: recentAttendance ? recentAttendance.slice(-5) : []
-    };
-  } catch (error) {
-    console.error('getDashboardData error:', error);
-    return null;
-  }
-}
+// ========================================
+// セットアップ（スクリプトエディタから実行）
+// ========================================
 
-/**
- * 勤怠記録を手動更新
- */
-function updateAttendanceManual(data) {
-  try {
-    var employee = getEmployeeById(data.employeeId);
-    if (!employee) {
-      return errorResponse('従業員が見つかりません', 'EMPLOYEE_NOT_FOUND');
-    }
-    
-    if (data.updatedBy !== data.employeeId && !hasPermission(data.updatedBy, 'admin')) {
-      return errorResponse('更新権限がありません', 'NO_PERMISSION');
-    }
-    
-    var existingRecord = getAttendanceRecord(data.employeeId, data.date);
-    
-    if (existingRecord) {
-      var workPattern = getWorkPattern(employee.workPatternId);
-      var calculatedTimes = calculateWorkingTimes(
-        data.clockIn,
-        data.clockOut,
-        data.breakMinutes || existingRecord.breakMinutes,
-        workPattern
-      );
-      
-      updateAttendanceRecord(existingRecord.recordId, {
-        clockOut: data.clockOut,
-        actualHours: calculatedTimes.actualHours,
-        overtimeHours: calculatedTimes.overtimeHours,
-        nightHours: calculatedTimes.nightHours,
-        note: data.note || existingRecord.note,
-        punchMethod: '手動',
-        updatedAt: formatDateTime(getNow())
-      });
-      
-      return successResponse({ recordId: existingRecord.recordId }, '勤怠記録を更新しました');
-    } else {
-      var workPattern = getWorkPattern(employee.workPatternId);
-      var breakMins = data.breakMinutes || (workPattern ? workPattern.breakMinutes : 60);
-      var calculatedTimes = calculateWorkingTimes(
-        data.clockIn,
-        data.clockOut,
-        breakMins,
-        workPattern
-      );
-      
-      var recordId = generateId('ATT');
-      var workType = isWorkingDay(new Date(data.date)) ? WORK_TYPES.NORMAL : WORK_TYPES.HOLIDAY_WORK;
-      
-      var rowData = [
-        recordId,
-        data.employeeId,
-        formatDate(data.date),
-        data.clockIn,
-        data.clockOut,
-        breakMins,
-        employee.workPatternId,
-        workType,
-        workPattern ? workPattern.scheduledHours : '8:00',
-        calculatedTimes.actualHours,
-        calculatedTimes.overtimeHours,
-        calculatedTimes.nightHours,
-        workType === WORK_TYPES.HOLIDAY_WORK ? calculatedTimes.actualHours : '0:00',
-        data.note || '',
-        '手動',
-        formatDateTime(getNow())
-      ];
-      
-      appendToSheet(SHEET_NAMES.ATTENDANCE, rowData);
-      
-      return successResponse({ recordId: recordId }, '勤怠記録を作成しました');
-    }
-  } catch (error) {
-    console.error('updateAttendanceManual error:', error);
-    return errorResponse(error.message, 'ERROR');
-  }
-}
-
-/**
- * 初期セットアップ
- */
+/** 初期セットアップ: 補助シートの作成・トリガー設定・規程ドキュメントの作成 */
 function initialSetup() {
-  setupTriggers();
-  setupDocumentSheet();
+  assertOwner_();
+  ensureSheet_(SHEET_NAMES.CREDENTIALS, SHEET_HEADERS.CREDENTIALS);
+  ensureSheet_(SHEET_NAMES.AUDIT_LOG, SHEET_HEADERS.AUDIT_LOG);
+  ensureSheet_(SHEET_NAMES.MONTHLY_SUMMARY, SHEET_HEADERS.MONTHLY_SUMMARY);
+  setupTriggers_();
+  setupDocumentSheet_();
   console.log('初期セットアップが完了しました');
 }
 
 /**
- * トリガーを設定
+ * パスワード未設定の在籍者に一時パスワードを発行し、実行ログに出力する。
+ * 本人に安全な方法で伝え、初回ログイン後に変更してもらうこと。
  */
-function setupTriggers() {
-  var triggers = ScriptApp.getProjectTriggers();
-  for (var i = 0; i < triggers.length; i++) {
-    ScriptApp.deleteTrigger(triggers[i]);
+function generateInitialPasswords() {
+  assertOwner_();
+  const issued = withLock_(function() {
+    return getActiveEmployees_()
+      .filter(function(emp) { return !getCredential_(emp.id); })
+      .map(function(emp) {
+        const temporary = generateTemporaryPassword_();
+        saveCredential_(emp.id, temporary, true);
+        return emp.id + '\t' + emp.name + '\t' + temporary;
+      });
+  });
+  if (issued.length === 0) {
+    console.log('パスワード未設定の従業員はいません');
+    return;
   }
-  
-  ScriptApp.newTrigger('dailyCheck36Agreement')
-    .timeBased()
-    .atHour(9)
-    .everyDays(1)
-    .create();
-  
-  ScriptApp.newTrigger('monthlyAggregation')
-    .timeBased()
-    .onMonthDay(1)
-    .atHour(1)
-    .create();
-  
-  ScriptApp.newTrigger('dailyLeaveGrantCheck')
-    .timeBased()
-    .atHour(0)
-    .everyDays(1)
-    .create();
-  
+  Logger.log('社員ID\t氏名\t一時パスワード\n' + issued.join('\n'));
+}
+
+/** このプロジェクトのトリガーだけを作り直す（他のトリガーは消さない） */
+function setupTriggers_() {
+  ScriptApp.getProjectTriggers().forEach(function(trigger) {
+    if (TRIGGER_HANDLERS_.indexOf(trigger.getHandlerFunction()) !== -1) {
+      ScriptApp.deleteTrigger(trigger);
+    }
+  });
+
+  ScriptApp.newTrigger('dailyCheck36Agreement').timeBased().atHour(9).everyDays(1).create();
+  ScriptApp.newTrigger('monthlyAggregation').timeBased().onMonthDay(1).atHour(1).create();
+  ScriptApp.newTrigger('dailyLeaveGrantCheck').timeBased().atHour(0).everyDays(1).create();
   console.log('トリガーを設定しました');
 }
 
-/**
- * 毎日の36協定チェック
- */
-function dailyCheck36Agreement() {
-  var yearMonth = getYearMonth(getToday());
-  var results = checkAll36Agreements(yearMonth);
-  
-  for (var i = 0; i < results.length; i++) {
-    var result = results[i];
-    if (result.status !== STATUS.AGREEMENT_36.NORMAL) {
-      var fullCheck = check36Agreement(result.employeeId, yearMonth);
-      send36AgreementWarningEmail(result.employeeId, fullCheck);
+// ========================================
+// トリガー
+// ========================================
+
+/** 毎日: 36協定チェック・年5日取得義務のアラート */
+function dailyCheck36Agreement(e) {
+  assertTriggerOrOwner_(e);
+  const ym = ymOf_(todayYmd_());
+  let alertCount = 0;
+  getActiveEmployees_().forEach(function(employee) {
+    const check = check36Agreement_(employee, ym);
+    if (!check.isExempt && check.status !== STATUS.AGREEMENT_36.NORMAL) {
+      send36AgreementWarningEmail_(employee, check);
+      alertCount++;
     }
+  });
+  console.log('36協定チェック完了: アラート ' + alertCount + '名');
+
+  if (Number(todayYmd_().slice(8, 10)) === 1) {
+    notifyAnnualLeaveObligations_();
   }
-  
-  console.log('36協定チェック完了: ' + results.length + '名');
 }
 
-/**
- * 月次集計処理
- */
-function monthlyAggregation() {
-  var today = getToday();
-  var lastMonth = new Date(today.getFullYear(), today.getMonth() - 1, 1);
-  var yearMonth = getYearMonth(lastMonth);
-  
-  var employees = getActiveEmployees();
-  var sheet = getSheet(SHEET_NAMES.MONTHLY_SUMMARY);
-  
-  for (var i = 0; i < employees.length; i++) {
-    var employee = employees[i];
-    var attendance = getMonthlyAttendance(employee.id, yearMonth);
-    var overtime = calculateMonthlyOvertime(employee.id, yearMonth);
-    var fiscalYear = getFiscalYear(lastMonth);
-    var yearlyOvertime = calculateYearlyOvertime(employee.id, fiscalYear);
-    var check = check36Agreement(employee.id, yearMonth);
-    
-    var workDays = 0;
-    var scheduledMinutes = 0;
-    var actualMinutes = 0;
-    var lateCount = 0;
-    var earlyLeaveCount = 0;
-    var paidLeaveDays = 0;
-    var absentDays = 0;
-    
-    var workPattern = getWorkPattern(employee.workPatternId);
-    var lateThreshold = parseInt(getSetting('LATE_THRESHOLD', '5'), 10);
-    
-    if (attendance && attendance.length > 0) {
-      for (var j = 0; j < attendance.length; j++) {
-        var record = attendance[j];
-        if (record.workType === WORK_TYPES.NORMAL || record.workType === WORK_TYPES.HOLIDAY_WORK) {
-          workDays++;
-          scheduledMinutes += timeToMinutes(record.scheduledHours || '8:00');
-          actualMinutes += timeToMinutes(record.actualHours);
-          
-          if (workPattern && record.clockIn) {
-            var scheduledStart = timeToMinutes(workPattern.startTime);
-            var actualStart = timeToMinutes(record.clockIn);
-            if (actualStart > scheduledStart + lateThreshold) {
-              lateCount++;
-            }
-          }
+/** 毎月1日: 前月の月次集計（再実行しても同じ行を上書きする） */
+function monthlyAggregation(e) {
+  assertTriggerOrOwner_(e);
+  const ym = addMonthsYm_(ymOf_(todayYmd_()), -1);
+  const count = aggregateMonth_(ym);
+  console.log('月次集計完了: ' + ym + ', ' + count + '名');
+}
+
+/** 毎日: 入社日基準の有給休暇の自動付与 */
+function dailyLeaveGrantCheck(e) {
+  assertTriggerOrOwner_(e);
+  const granted = grantPaidLeaves_(todayYmd_());
+  granted.forEach(function(g) {
+    console.log('有給付与: ' + g.employeeName + ' ' + g.date + ' ' + g.days + '日（繰越 ' + g.carriedOver + '日）');
+  });
+}
+
+// ========================================
+// 月次集計
+// ========================================
+
+/** 月次集計を作成・更新する。集計した人数を返す */
+function aggregateMonth_(yearMonth) {
+  return withLock_(function() {
+    ensureSheet_(SHEET_NAMES.MONTHLY_SUMMARY, SHEET_HEADERS.MONTHLY_SUMMARY);
+    const employees = getActiveEmployees_();
+    const paidTypeId = getPaidLeaveTypeId_();
+    const absenceTypeId = normalizeId_(getSetting_('ABSENCE_LEAVE_TYPE_ID'));
+    const lateThreshold = getSettingNumber_('LATE_THRESHOLD', 0);
+    const earlyThreshold = getSettingNumber_('EARLY_LEAVE_THRESHOLD', 0);
+    const lastDay = addDaysYmd_(addMonthsYm_(yearMonth, 1) + '/01', -1);
+    const firstDay = yearMonth + '/01';
+
+    // 既存行（社員ID＋年月）の位置
+    const existingRows = {};
+    getSheetRecords_(SHEET_NAMES.MONTHLY_SUMMARY).forEach(function(r) {
+      const key = normalizeId_(r.row[COLUMNS.MONTHLY_SUMMARY.EMPLOYEE_ID]) + '|' + toYmOfCell_(r.row[COLUMNS.MONTHLY_SUMMARY.YEAR_MONTH]);
+      if (!existingRows[key]) existingRows[key] = r.rowIndex;
+    });
+
+    const rows = employees.map(function(employee) {
+      const attendance = getMonthlyAttendance_(employee.id, yearMonth);
+      const pattern = getWorkPattern_(employee.workPatternId);
+      const totals = getMonthlyTotals_(employee.id, yearMonth);
+      const check = check36Agreement_(employee, yearMonth);
+
+      let workDays = 0;
+      let scheduledMinutes = 0;
+      let actualMinutes = 0;
+      let lateCount = 0;
+      let earlyLeaveCount = 0;
+
+      attendance.forEach(function(record) {
+        if (!record.clockIn) return;
+        if (record.workType !== WORK_TYPES.NORMAL && record.workType !== WORK_TYPES.HOLIDAY_WORK) return;
+        workDays++;
+        actualMinutes += record.actualMinutes;
+        if (record.workType !== WORK_TYPES.NORMAL || !pattern) return;
+        scheduledMinutes += record.scheduledMinutes || pattern.scheduledMinutes;
+
+        // フレックスはコアタイム、それ以外は始業・終業時刻で判定
+        const startRef = pattern.isFlex ? pattern.coreStart : pattern.startTime;
+        const endRef = pattern.isFlex ? pattern.coreEnd : pattern.endTime;
+        if (startRef && parseHm_(record.clockIn) > parseHm_(startRef) + lateThreshold) lateCount++;
+        if (endRef && record.clockOut) {
+          const out = parseHm_(record.clockOut);
+          const overnight = out < parseHm_(record.clockIn);
+          if (!overnight && out < parseHm_(endRef) - earlyThreshold) earlyLeaveCount++;
         }
+      });
+
+      // 休暇日数は対象月に含まれる日数で按分（月をまたぐ申請に対応）
+      let paidLeaveDays = 0;
+      let absentDays = 0;
+      getEmployeeLeaveRequests_(employee.id, STATUS.LEAVE_REQUEST.APPROVED).forEach(function(request) {
+        const isPaid = sameId_(request.leaveTypeId, paidTypeId);
+        const isAbsence = sameId_(request.leaveTypeId, absenceTypeId);
+        if (!isPaid && !isAbsence) return;
+        const days = countLeaveDaysWithin_(request, firstDay, lastDay);
+        if (isPaid) paidLeaveDays += days;
+        if (isAbsence) absentDays += days;
+      });
+
+      return {
+        key: employee.id + '|' + yearMonth,
+        row: [
+          employee.id,
+          yearMonth,
+          workDays,
+          formatHm_(scheduledMinutes),
+          formatHm_(actualMinutes),
+          formatHm_(totals.scheduledOvertimeMinutes),
+          formatHm_(totals.nightMinutes),
+          formatHm_(totals.holidayMinutes),
+          paidLeaveDays,
+          absentDays,
+          lateCount,
+          earlyLeaveCount,
+          check.status,
+          formatHm_(getPeriodLegalOvertime_(employee.id, yearMonth)),
+          formatDateTime_(new Date()),
+          formatHm_(getRoundedLegalOvertime_(employee.id, yearMonth)),
+          formatHm_(totals.legalHolidayMinutes)
+        ]
+      };
+    });
+
+    const sheet = getSheet_(SHEET_NAMES.MONTHLY_SUMMARY);
+    const toAppend = [];
+    rows.forEach(function(item) {
+      // '2025/04' が日付に自動変換されないよう、年月はテキストとして書き込む
+      item.row[1] = "'" + yearMonth;
+      if (existingRows[item.key]) {
+        sheet.getRange(existingRows[item.key], 1, 1, item.row.length).setValues([item.row]);
+      } else {
+        toAppend.push(item.row);
       }
+    });
+    if (toAppend.length > 0) {
+      sheet.getRange(sheet.getLastRow() + 1, 1, toAppend.length, toAppend[0].length).setValues(toAppend);
     }
-    
-    var leaveRequests = getEmployeeLeaveRequests(employee.id, STATUS.LEAVE_REQUEST.APPROVED);
-    if (leaveRequests && leaveRequests.length > 0) {
-      for (var k = 0; k < leaveRequests.length; k++) {
-        var request = leaveRequests[k];
-        if (getYearMonth(request.startDate) === yearMonth) {
-          if (request.leaveTypeId === 'LEAVE001') {
-            paidLeaveDays += request.daysTaken;
-          } else if (request.leaveTypeId === 'LEAVE010') {
-            absentDays += request.daysTaken;
-          }
-        }
-      }
+    invalidateSheet_(SHEET_NAMES.MONTHLY_SUMMARY);
+    return rows.length;
+  });
+}
+
+/** 月次集計シートの「年月」セル（Date または文字列）を 'yyyy/MM' に */
+function toYmOfCell_(value) {
+  if (value instanceof Date) return Utilities.formatDate(value, getTimeZone_(), 'yyyy/MM');
+  const m = String(value || '').match(/^(\d{4})[\/-](\d{1,2})/);
+  return m ? m[1] + '/' + String(m[2]).padStart(2, '0') : '';
+}
+
+// ========================================
+// 有給休暇の付与
+// ========================================
+
+const GRANT_LOOKBACK_DAYS_ = 7; // トリガーが失敗した日があっても後日付与できるようにする
+
+/**
+ * 入社日基準（6か月後に10日、以後1年ごと）で有給休暇を付与する。
+ * 付与日の年度の残数行がすでにあれば付与済みとみなす（何度実行しても二重付与しない）。
+ * ※ 出勤率8割の要件、所定労働日数が少ない労働者の比例付与には対応していない。
+ */
+function grantPaidLeaves_(asOfYmd) {
+  return withLock_(function() {
+    const paidTypeId = getPaidLeaveTypeId_();
+    const leaveType = getLeaveType_(paidTypeId);
+    const maxCarryOver = leaveType ? leaveType.maxCarryOver : '';
+    const from = addDaysYmd_(asOfYmd, -GRANT_LOOKBACK_DAYS_);
+    const granted = [];
+
+    getActiveEmployees_().forEach(function(employee) {
+      if (!employee.hireDate) return;
+      const schedule = getPaidLeaveGrantSchedule_(employee.hireDate, asOfYmd);
+      schedule
+        .filter(function(g) { return g.date > from; })
+        .forEach(function(grant) {
+          const year = getFiscalYear_(grant.date);
+          if (getLeaveBalanceByYear_(employee.id, paidTypeId, year)) return;
+
+          // 繰り越せるのは直前の付与期間の行だけ。その行がない場合に、さらに古い（時効済みの）
+          // 付与分を拾って繰り越さないよう、直前の付与日の年度の行に限定する
+          const previousGrant = grant.index > 0 ? schedule[grant.index - 1] : null;
+          const previous = previousGrant
+            ? getLeaveBalanceByYear_(employee.id, paidTypeId, getFiscalYear_(previousGrant.date))
+            : null;
+          const carriedOver = previous ? calcPaidLeaveCarryOver_(previous, maxCarryOver) : 0;
+          appendRow_(SHEET_NAMES.LEAVE_BALANCE, [
+            employee.id,
+            paidTypeId,
+            year,
+            carriedOver,
+            grant.days,
+            0,
+            carriedOver + grant.days,
+            grant.date
+          ]);
+          granted.push({ employeeName: employee.name, date: grant.date, days: grant.days, carriedOver: carriedOver });
+        });
+    });
+    return granted;
+  });
+}
+
+/** 年5日の取得義務の期限が近い従業員を管理者へ通知する */
+function notifyAnnualLeaveObligations_() {
+  const adminEmail = getSetting_('NOTIFICATION_EMAIL');
+  if (!adminEmail) return;
+  const today = todayYmd_();
+  const alertBefore = addMonthsYmd_(today, getSettingNumber_('LEAVE_OBLIGATION_ALERT_MONTHS', 3));
+  const lines = [];
+  getActiveEmployees_().forEach(function(employee) {
+    const ob = getAnnualLeaveObligation_(employee, today);
+    if (ob.applicable && ob.shortfallDays > 0 && ob.deadline <= alertBefore) {
+      lines.push('・' + employee.name + '（' + employee.department + '）: 取得 ' + ob.takenDays + '日 / 5日、期限 ' + ob.deadline);
     }
-    
-    var rowData = [
-      employee.id,
-      yearMonth,
-      workDays,
-      minutesToTime(scheduledMinutes),
-      minutesToTime(actualMinutes),
-      overtime.totalHours,
-      overtime.nightHours,
-      overtime.holidayHours,
-      paidLeaveDays,
-      absentDays,
-      lateCount,
-      earlyLeaveCount,
-      check.status,
-      yearlyOvertime.totalHours,
-      formatDateTime(getNow())
-    ];
-    
-    sheet.appendRow(rowData);
-  }
-  
-  console.log('月次集計完了: ' + yearMonth + ', ' + employees.length + '名');
-}
-
-/**
- * 有給休暇自動付与チェック
- */
-function dailyLeaveGrantCheck() {
-  var today = getToday();
-  var employees = getActiveEmployees();
-  
-  for (var i = 0; i < employees.length; i++) {
-    var employee = employees[i];
-    if (!employee.hireDate) continue;
-    
-    var hireDate = new Date(employee.hireDate);
-    var todayMonth = today.getMonth();
-    var todayDate = today.getDate();
-    var hireMonth = hireDate.getMonth();
-    var hireDateDay = hireDate.getDate();
-    
-    if (todayMonth === hireMonth && todayDate === hireDateDay) {
-      var yearsOfService = calculateYearsOfService(employee.id, today);
-      
-      if (yearsOfService >= 0.5) {
-        var grantDays = calculateLegalPaidLeaveDays(yearsOfService);
-        grantPaidLeave(employee.id, grantDays);
-        console.log('有給付与: ' + employee.name + ', ' + grantDays + '日');
-      }
-    }
-  }
-}
-
-/**
- * 有給休暇を付与
- */
-function grantPaidLeave(employeeId, days) {
-  var fiscalYear = getFiscalYear(getToday());
-  var sheet = getSheet(SHEET_NAMES.LEAVE_BALANCE);
-  
-  var currentBalance = getLeaveBalance(employeeId, 'LEAVE001', fiscalYear);
-  
-  if (currentBalance) {
-    var leaveType = getLeaveType('LEAVE001');
-    var maxCarryOver = leaveType ? leaveType.maxCarryOver : 20;
-    var carryOver = Math.min(currentBalance.remaining, maxCarryOver);
-    
-    var newFiscalYear = fiscalYear + 1;
-    var rowData = [
-      employeeId,
-      'LEAVE001',
-      newFiscalYear,
-      carryOver,
-      days,
-      0,
-      carryOver + days,
-      formatDate(getToday())
-    ];
-    
-    sheet.appendRow(rowData);
-  } else {
-    var rowData = [
-      employeeId,
-      'LEAVE001',
-      fiscalYear,
-      0,
-      days,
-      0,
-      days,
-      formatDate(getToday())
-    ];
-    
-    sheet.appendRow(rowData);
-  }
-}
-
-/**
- * テスト用：出勤打刻
- */
-function testClockIn() {
-  var result = clockIn('EMP001', 'Web', 'テスト打刻');
-  console.log(JSON.stringify(result, null, 2));
-}
-
-/**
- * テスト用：退勤打刻
- */
-function testClockOut() {
-  var result = clockOut('EMP001', 'Web', '');
-  console.log(JSON.stringify(result, null, 2));
-}
-
-/**
- * テスト用：ダッシュボードデータ取得
- */
-function testGetDashboard() {
-  var result = getDashboardData('EMP001');
-  console.log(JSON.stringify(result, null, 2));
-}
-
-/**
- * テスト用：36協定チェック
- */
-function testCheck36Agreement() {
-  var result = check36Agreement('EMP003');
-  console.log(JSON.stringify(result, null, 2));
-}
-
-/**
- * テスト用：従業員取得
- */
-function testGetEmployees() {
-  var result = getActiveEmployees();
-  console.log('従業員数: ' + result.length);
-  if (result.length > 0) {
-    console.log('最初の従業員: ' + JSON.stringify(result[0]));
-  }
-}
-function testWebCall() {
-  console.log('=== Webからの呼び出しをシミュレート ===');
-  
-  // 1. SPREADSHEET_ID確認
-  console.log('SPREADSHEET_ID: ' + SPREADSHEET_ID);
-  
-  // 2. getSpreadsheet確認
-  try {
-    var ss = getSpreadsheet();
-    console.log('getSpreadsheet: ' + (ss ? ss.getName() : 'null'));
-  } catch(e) {
-    console.log('getSpreadsheet エラー: ' + e.message);
-  }
-  
-  // 3. SHEET_NAMES確認
-  console.log('SHEET_NAMES.EMPLOYEES: ' + SHEET_NAMES.EMPLOYEES);
-  
-  // 4. getActiveEmployees確認
-  try {
-    var emps = getActiveEmployees();
-    console.log('getActiveEmployees: ' + (emps ? emps.length + '名' : 'null'));
-    return emps;
-  } catch(e) {
-    console.log('getActiveEmployees エラー: ' + e.message);
-    return null;
-  }
-}
-function testHtmlOutput() {
-  try {
-    var template = HtmlService.createTemplateFromFile('index');
-    var html = template.evaluate().getContent();
-    
-    console.log('HTML長さ: ' + html.length + '文字');
-    console.log('最初の500文字:');
-    console.log(html.substring(0, 500));
-    
-    // google.script.runが含まれているか確認
-    if (html.indexOf('google.script.run') > -1) {
-      console.log('google.script.run: 含まれている');
-    } else {
-      console.log('google.script.run: 含まれていない ← 問題！');
-    }
-    
-    // CSSが展開されているか確認
-    if (html.indexOf('<style>') > -1) {
-      console.log('CSS: 展開されている');
-    } else {
-      console.log('CSS: 展開されていない ← 問題！');
-    }
-    
-  } catch (e) {
-    console.log('エラー: ' + e.message);
-  }
-}
-function testSimpleHtml() {
-  var html = '<!DOCTYPE html><html><head></head><body>' +
-    '<h1>テスト</h1>' +
-    '<button onclick="testRun()">テスト実行</button>' +
-    '<div id="result"></div>' +
-    '<script>' +
-    'function testRun() {' +
-    '  document.getElementById("result").innerText = "実行中...";' +
-    '  google.script.run' +
-    '    .withSuccessHandler(function(r) {' +
-    '      document.getElementById("result").innerText = "成功: " + r.length + "名";' +
-    '    })' +
-    '    .withFailureHandler(function(e) {' +
-    '      document.getElementById("result").innerText = "失敗: " + e.message;' +
-    '    })' +
-    '    .testGetEmployeesForWeb();' +
-    '}' +
-    '<\/script>' +
-    '</body></html>';
-  
-  return HtmlService.createHtmlOutput(html)
-    .setTitle('テスト')
-    .setXFrameOptionsMode(HtmlService.XFrameOptionsMode.ALLOWALL);
-}
-
-function testGetEmployeesForWeb() {
-  var employees = getActiveEmployees();
-  return employees;
-}
-function testGetEmployeesForWebDirect() {
-  try {
-    var result = testGetEmployeesForWeb();
-    console.log('結果:', result);
-    console.log('件数:', result ? result.length : 'null');
-  } catch (e) {
-    console.log('エラー:', e.message);
-  }
+  });
+  if (lines.length === 0) return;
+  sendMail_(String(adminEmail), '【有給休暇】年5日の取得義務の期限が近い従業員がいます', [
+    '年次有給休暇の年5日の取得義務（労働基準法第39条第7項）について、期限が近い従業員がいます。',
+    '',
+    lines.join('\n'),
+    '',
+    '時季指定などの対応をお願いします。'
+  ].join('\n'));
 }

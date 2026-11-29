@@ -2,288 +2,337 @@
  * 勤怠管理システム - 勤怠サービス
  */
 
-/**
- * 出勤打刻
- */
-function clockIn(employeeId, punchMethod = 'Web', note = '') {
-  const employee = getEmployeeById(employeeId);
-  if (!employee) {
-    return errorResponse('従業員が見つかりません', 'EMPLOYEE_NOT_FOUND');
-  }
-  
-  const now = getNow();
-  const today = formatDate(now);
-  
-  // 既に出勤打刻があるかチェック
-  const existingRecord = getAttendanceRecord(employeeId, today);
-  if (existingRecord && existingRecord.clockIn) {
-    return errorResponse('本日は既に出勤打刻済みです', 'ALREADY_CLOCKED_IN');
-  }
-  
-  const workPattern = getWorkPattern(employee.workPatternId);
-  const recordId = generateId('ATT');
-  const workType = isWorkingDay(now) ? WORK_TYPES.NORMAL : WORK_TYPES.HOLIDAY_WORK;
-  
-  const rowData = [
-    recordId,                           // 記録ID
-    employeeId,                         // 社員ID
-    today,                              // 日付
-    formatTime(now),                    // 出勤時刻
-    '',                                 // 退勤時刻
-    workPattern ? workPattern.breakMinutes : 60, // 休憩時間
-    employee.workPatternId,             // 勤務形態ID
-    workType,                           // 勤務区分
-    workPattern ? workPattern.scheduledHours : '8:00', // 所定労働時間
-    '',                                 // 実労働時間
-    '',                                 // 残業時間
-    '',                                 // 深夜残業時間
-    '',                                 // 休日労働時間
-    note,                               // 備考
-    punchMethod,                        // 打刻方法
-    formatDateTime(now)                 // 更新日時
-  ];
-  
-  appendToSheet(SHEET_NAMES.ATTENDANCE, rowData);
-  
-  return successResponse({
-    recordId: recordId,
-    employeeId: employeeId,
-    employeeName: employee.name,
-    date: today,
-    clockIn: formatTime(now),
-    workType: workType
-  }, '出勤打刻が完了しました');
-}
+const ATTENDANCE_COLUMN_COUNT_ = 16;
 
-/**
- * 退勤打刻
- */
-function clockOut(employeeId, punchMethod = 'Web', note = '') {
-  const employee = getEmployeeById(employeeId);
-  if (!employee) {
-    return errorResponse('従業員が見つかりません', 'EMPLOYEE_NOT_FOUND');
-  }
-  
-  const now = getNow();
-  const today = formatDate(now);
-  
-  // 出勤打刻があるかチェック
-  const existingRecord = getAttendanceRecord(employeeId, today);
-  if (!existingRecord) {
-    return errorResponse('本日の出勤打刻がありません', 'NOT_CLOCKED_IN');
-  }
-  if (existingRecord.clockOut) {
-    return errorResponse('本日は既に退勤打刻済みです', 'ALREADY_CLOCKED_OUT');
-  }
-  
-  // 勤務時間を計算
-  const workPattern = getWorkPattern(employee.workPatternId);
-  const calculatedTimes = calculateWorkingTimes(
-    existingRecord.clockIn,
-    formatTime(now),
-    existingRecord.breakMinutes,
-    workPattern
-  );
-  
-  // レコードを更新
-  updateAttendanceRecord(existingRecord.recordId, {
-    clockOut: formatTime(now),
-    actualHours: calculatedTimes.actualHours,
-    overtimeHours: calculatedTimes.overtimeHours,
-    nightHours: calculatedTimes.nightHours,
-    holidayHours: existingRecord.workType === WORK_TYPES.HOLIDAY_WORK ? calculatedTimes.actualHours : '0:00',
-    note: existingRecord.note ? existingRecord.note + ' ' + note : note,
-    punchMethod: punchMethod,
-    updatedAt: formatDateTime(now)
-  });
-  
-  return successResponse({
-    recordId: existingRecord.recordId,
-    employeeId: employeeId,
-    employeeName: employee.name,
-    date: today,
-    clockIn: existingRecord.clockIn,
-    clockOut: formatTime(now),
-    actualHours: calculatedTimes.actualHours,
-    overtimeHours: calculatedTimes.overtimeHours
-  }, '退勤打刻が完了しました');
-}
-
-/**
- * 勤怠記録を取得
- */
-function getAttendanceRecord(employeeId, date) {
-  const sheet = getSheet(SHEET_NAMES.ATTENDANCE);
-  const data = sheet.getDataRange().getValues();
+function rowToAttendance_(row, rowIndex) {
   const cols = COLUMNS.ATTENDANCE;
-  const dateStr = formatDate(date);
-  
-  for (let i = 1; i < data.length; i++) {
-    const row = data[i];
-    if (row[cols.EMPLOYEE_ID] === employeeId && formatDate(row[cols.DATE]) === dateStr) {
-      return {
-        rowIndex: i + 1,
-        recordId: row[cols.RECORD_ID],
-        employeeId: row[cols.EMPLOYEE_ID],
-        date: formatDate(row[cols.DATE]),
-        clockIn: formatTime(row[cols.CLOCK_IN]),
-        clockOut: formatTime(row[cols.CLOCK_OUT]),
-        breakMinutes: row[cols.BREAK_MINUTES],
-        workPatternId: row[cols.WORK_PATTERN_ID],
-        workType: row[cols.WORK_TYPE],
-        scheduledHours: row[cols.SCHEDULED_HOURS],
-        actualHours: row[cols.ACTUAL_HOURS],
-        overtimeHours: row[cols.OVERTIME_HOURS],
-        nightHours: row[cols.NIGHT_HOURS],
-        holidayHours: row[cols.HOLIDAY_HOURS],
-        note: row[cols.NOTE],
-        punchMethod: row[cols.PUNCH_METHOD],
-        updatedAt: row[cols.UPDATED_AT]
-      };
-    }
+  return {
+    rowIndex: rowIndex,
+    row: row,
+    recordId: normalizeId_(row[cols.RECORD_ID]),
+    employeeId: normalizeId_(row[cols.EMPLOYEE_ID]),
+    date: toYmd_(row[cols.DATE]),
+    clockIn: toHm_(row[cols.CLOCK_IN]),
+    clockOut: toHm_(row[cols.CLOCK_OUT]),
+    breakMinutes: toNumber_(row[cols.BREAK_MINUTES], 0),
+    workPatternId: normalizeId_(row[cols.WORK_PATTERN_ID]),
+    workType: String(row[cols.WORK_TYPE] || ''),
+    scheduledMinutes: toDurationMinutes_(row[cols.SCHEDULED_HOURS], 0),
+    actualMinutes: toDurationMinutes_(row[cols.ACTUAL_HOURS], 0),
+    overtimeMinutes: toDurationMinutes_(row[cols.OVERTIME_HOURS], 0),
+    nightMinutes: toDurationMinutes_(row[cols.NIGHT_HOURS], 0),
+    holidayMinutes: toDurationMinutes_(row[cols.HOLIDAY_HOURS], 0),
+    note: String(row[cols.NOTE] || ''),
+    punchMethod: String(row[cols.PUNCH_METHOD] || ''),
+    updatedAt: formatDateTime_(row[cols.UPDATED_AT])
+  };
+}
+
+/** ブラウザに返す形式（Date を含めない。google.script.run は Date を返せない） */
+function toPublicAttendance_(record) {
+  return {
+    recordId: record.recordId,
+    date: record.date,
+    clockIn: record.clockIn,
+    clockOut: record.clockOut,
+    breakMinutes: record.breakMinutes,
+    workType: record.workType,
+    actualHours: record.clockOut ? formatHm_(record.actualMinutes) : '',
+    overtimeHours: record.clockOut ? formatHm_(record.overtimeMinutes) : '',
+    nightHours: record.clockOut ? formatHm_(record.nightMinutes) : '',
+    holidayHours: record.clockOut ? formatHm_(record.holidayMinutes) : '',
+    note: record.note
+  };
+}
+
+/** 従業員ID → 勤怠記録（日付順）のマップ */
+function getAttendanceByEmployee_() {
+  return memo_('derived:attendance-by-employee', function() {
+    const map = {};
+    getSheetRecords_(SHEET_NAMES.ATTENDANCE).forEach(function(r) {
+      const record = rowToAttendance_(r.row, r.rowIndex);
+      if (!record.employeeId || !record.date) return;
+      (map[record.employeeId] = map[record.employeeId] || []).push(record);
+    });
+    Object.keys(map).forEach(function(id) {
+      map[id].sort(function(a, b) { return a.date < b.date ? -1 : a.date > b.date ? 1 : a.rowIndex - b.rowIndex; });
+    });
+    return map;
+  });
+}
+
+function getEmployeeAttendance_(employeeId) {
+  return getAttendanceByEmployee_()[normalizeId_(employeeId)] || [];
+}
+
+function findAttendance_(employeeId, ymd) {
+  return getEmployeeAttendance_(employeeId).filter(function(r) { return r.date === ymd; })[0] || null;
+}
+
+function getMonthlyAttendance_(employeeId, yearMonth) {
+  return getEmployeeAttendance_(employeeId).filter(function(r) { return ymOf_(r.date) === yearMonth; });
+}
+
+/** 打刻・手修正の勤務時間を計算する */
+function computeAttendanceTimes_(employee, clockIn, clockOut, breakMinutes, dayOffset, scheduledMinutes) {
+  const start = parseHm_(clockIn);
+  const end = parseHm_(clockOut) + (dayOffset || 0) * MINUTES_PER_DAY;
+  return calcDailyWorkTimes_({
+    startMinutes: start,
+    endMinutes: end,
+    breakMinutes: breakMinutes,
+    scheduledMinutes: scheduledMinutes > 0 ? scheduledMinutes : getScheduledMinutes_(employee),
+    nightStart: getSettingMinutes_('NIGHT_WORK_START'),
+    nightEnd: getSettingMinutes_('NIGHT_WORK_END'),
+    dailyRounding: getDailyRoundingMode_(),
+    roundingUnit: getSettingNumber_('OVERTIME_UNIT', 15)
+  });
+}
+
+/** 計算結果を行データに反映する */
+function applyTimesToRow_(row, record, times, workType) {
+  const cols = COLUMNS.ATTENDANCE;
+  row[cols.ACTUAL_HOURS] = formatHm_(times.actualMinutes);
+  row[cols.OVERTIME_HOURS] = formatHm_(times.overtimeMinutes);
+  row[cols.NIGHT_HOURS] = formatHm_(times.nightMinutes);
+  row[cols.HOLIDAY_HOURS] = workType === WORK_TYPES.HOLIDAY_WORK ? formatHm_(times.actualMinutes) : '0:00';
+  return row;
+}
+
+function getMaxShiftMinutes_() {
+  return getSettingNumber_('MAX_SHIFT_HOURS', 24) * 60;
+}
+
+/**
+ * 退勤打刻の対象となる「勤務中」の記録を探す。
+ * 当日の記録を優先し、なければ前日から日付をまたいで勤務中の記録を返す。
+ * @return {{record:Object, dayOffset:number}|null}
+ */
+function findOpenShift_(employeeId, today, nowMinutes) {
+  const todayRecord = findAttendance_(employeeId, today);
+  if (todayRecord && todayRecord.clockIn && !todayRecord.clockOut) {
+    return { record: todayRecord, dayOffset: 0 };
+  }
+  const yesterday = findAttendance_(employeeId, addDaysYmd_(today, -1));
+  if (yesterday && yesterday.clockIn && !yesterday.clockOut) {
+    const elapsed = nowMinutes + MINUTES_PER_DAY - parseHm_(yesterday.clockIn);
+    if (elapsed <= getMaxShiftMinutes_()) return { record: yesterday, dayOffset: 1 };
   }
   return null;
 }
 
-/**
- * 勤怠記録を更新
- */
-function updateAttendanceRecord(recordId, updates) {
-  const sheet = getSheet(SHEET_NAMES.ATTENDANCE);
-  const data = sheet.getDataRange().getValues();
-  const cols = COLUMNS.ATTENDANCE;
-  
-  for (let i = 1; i < data.length; i++) {
-    if (data[i][cols.RECORD_ID] === recordId) {
-      const rowIndex = i + 1;
-      
-      if (updates.clockOut !== undefined) {
-        sheet.getRange(rowIndex, cols.CLOCK_OUT + 1).setValue(updates.clockOut);
-      }
-      if (updates.actualHours !== undefined) {
-        sheet.getRange(rowIndex, cols.ACTUAL_HOURS + 1).setValue(updates.actualHours);
-      }
-      if (updates.overtimeHours !== undefined) {
-        sheet.getRange(rowIndex, cols.OVERTIME_HOURS + 1).setValue(updates.overtimeHours);
-      }
-      if (updates.nightHours !== undefined) {
-        sheet.getRange(rowIndex, cols.NIGHT_HOURS + 1).setValue(updates.nightHours);
-      }
-      if (updates.holidayHours !== undefined) {
-        sheet.getRange(rowIndex, cols.HOLIDAY_HOURS + 1).setValue(updates.holidayHours);
-      }
-      if (updates.note !== undefined) {
-        sheet.getRange(rowIndex, cols.NOTE + 1).setValue(updates.note);
-      }
-      if (updates.punchMethod !== undefined) {
-        sheet.getRange(rowIndex, cols.PUNCH_METHOD + 1).setValue(updates.punchMethod);
-      }
-      if (updates.updatedAt !== undefined) {
-        sheet.getRange(rowIndex, cols.UPDATED_AT + 1).setValue(updates.updatedAt);
-      }
-      
-      return true;
+// ========================================
+// 打刻
+// ========================================
+
+function clockIn_(employee, punchMethod, note) {
+  return withLock_(function() {
+    const today = todayYmd_();
+    const now = nowHm_();
+    const existing = findAttendance_(employee.id, today);
+    if (existing && existing.clockIn) {
+      throw new AppError_('本日は既に出勤打刻済みです', 'ALREADY_CLOCKED_IN');
     }
-  }
-  return false;
+
+    const pattern = getWorkPattern_(employee.workPatternId);
+    const workType = isWorkingDay_(today) ? WORK_TYPES.NORMAL : WORK_TYPES.HOLIDAY_WORK;
+    const cols = COLUMNS.ATTENDANCE;
+    let recordId;
+
+    if (existing) {
+      // 出勤時刻が空の記録（事前登録など）がある場合はそれを使う
+      recordId = existing.recordId;
+      const row = copyRow_(existing.row, ATTENDANCE_COLUMN_COUNT_);
+      row[cols.CLOCK_IN] = now;
+      row[cols.PUNCH_METHOD] = punchMethod;
+      row[cols.UPDATED_AT] = formatDateTime_(new Date());
+      writeRow_(SHEET_NAMES.ATTENDANCE, existing.rowIndex, row);
+    } else {
+      recordId = generateId_('ATT');
+      appendRow_(SHEET_NAMES.ATTENDANCE, [
+        recordId,
+        employee.id,
+        today,
+        now,
+        '',
+        pattern ? pattern.breakMinutes : 60,
+        employee.workPatternId,
+        workType,
+        pattern ? pattern.scheduledHours : '8:00',
+        '', '', '', '',
+        sanitizeText_(note, 200),
+        punchMethod,
+        formatDateTime_(new Date())
+      ]);
+    }
+
+    return {
+      recordId: recordId,
+      employeeName: employee.name,
+      date: today,
+      clockIn: now,
+      workType: workType
+    };
+  });
 }
 
-/**
- * 勤務時間を計算
- */
-function calculateWorkingTimes(clockIn, clockOut, breakMinutes, workPattern) {
-  const clockInMinutes = timeToMinutes(clockIn);
-  let clockOutMinutes = timeToMinutes(clockOut);
-  
-  // 日をまたぐ場合
-  if (clockOutMinutes < clockInMinutes) {
-    clockOutMinutes += 24 * 60;
+function clockOut_(employee, punchMethod, note) {
+  return withLock_(function() {
+    const today = todayYmd_();
+    const now = nowHm_();
+    const shift = findOpenShift_(employee.id, today, parseHm_(now));
+
+    if (!shift) {
+      const todayRecord = findAttendance_(employee.id, today);
+      if (todayRecord && todayRecord.clockOut) {
+        throw new AppError_('本日は既に退勤打刻済みです', 'ALREADY_CLOCKED_OUT');
+      }
+      throw new AppError_('出勤打刻がありません', 'NOT_CLOCKED_IN');
+    }
+
+    const record = shift.record;
+    const times = computeAttendanceTimes_(employee, record.clockIn, now, record.breakMinutes, shift.dayOffset, record.scheduledMinutes);
+    const cols = COLUMNS.ATTENDANCE;
+    const row = copyRow_(record.row, ATTENDANCE_COLUMN_COUNT_);
+    row[cols.CLOCK_OUT] = now;
+    applyTimesToRow_(row, record, times, record.workType);
+    const extraNote = sanitizeText_(note, 200);
+    row[cols.NOTE] = record.note && extraNote ? record.note + ' ' + extraNote : (record.note || extraNote);
+    row[cols.PUNCH_METHOD] = punchMethod;
+    row[cols.UPDATED_AT] = formatDateTime_(new Date());
+    writeRow_(SHEET_NAMES.ATTENDANCE, record.rowIndex, row);
+
+    return {
+      recordId: record.recordId,
+      employeeName: employee.name,
+      date: record.date,
+      clockIn: record.clockIn,
+      clockOut: now,
+      actualHours: formatHm_(times.actualMinutes),
+      overtimeHours: formatHm_(times.overtimeMinutes)
+    };
+  });
+}
+
+function getTodayAttendanceStatus_(employeeId) {
+  const today = todayYmd_();
+  const shift = findOpenShift_(employeeId, today, parseHm_(nowHm_()));
+  if (shift) {
+    return {
+      status: 'working',
+      message: '勤務中',
+      clockIn: (shift.dayOffset === 1 ? '前日 ' : '') + shift.record.clockIn
+    };
   }
-  
-  // 実労働時間（分）
-  const totalMinutes = clockOutMinutes - clockInMinutes - breakMinutes;
-  const actualMinutes = Math.max(0, totalMinutes);
-  
-  // 所定労働時間（分）
-  const scheduledMinutes = workPattern ? timeToMinutes(workPattern.scheduledHours) : 8 * 60;
-  
-  // 残業時間（分）
-  let overtimeMinutes = Math.max(0, actualMinutes - scheduledMinutes);
-  overtimeMinutes = roundOvertimeMinutes(overtimeMinutes);
-  
-  // 深夜残業時間（22:00-05:00）
-  const nightStartMinutes = timeToMinutes(getSetting('NIGHT_WORK_START', '22:00'));
-  const nightEndMinutes = timeToMinutes(getSetting('NIGHT_WORK_END', '05:00')) + 24 * 60;
-  
-  let nightMinutes = 0;
-  if (clockOutMinutes > nightStartMinutes) {
-    nightMinutes = Math.min(clockOutMinutes, nightEndMinutes) - Math.max(clockInMinutes, nightStartMinutes);
-    nightMinutes = Math.max(0, nightMinutes);
+  const record = findAttendance_(employeeId, today);
+  if (!record || !record.clockIn) {
+    return { status: 'not_clocked_in', message: '未出勤' };
   }
-  
   return {
-    actualHours: minutesToTime(actualMinutes),
-    overtimeHours: minutesToTime(overtimeMinutes),
-    nightHours: minutesToTime(nightMinutes)
+    status: 'clocked_out',
+    message: '退勤済み',
+    clockIn: record.clockIn,
+    clockOut: record.clockOut,
+    actualHours: formatHm_(record.actualMinutes)
   };
 }
 
-/**
- * 従業員の月間勤怠記録を取得
- */
-function getMonthlyAttendance(employeeId, yearMonth) {
-  const data = getSheetData(SHEET_NAMES.ATTENDANCE);
-  const cols = COLUMNS.ATTENDANCE;
-  
-  return data
-    .filter(row => {
-      return row[cols.EMPLOYEE_ID] === employeeId && 
-             getYearMonth(row[cols.DATE]) === yearMonth;
-    })
-    .map(row => ({
-      recordId: row[cols.RECORD_ID],
-      date: formatDate(row[cols.DATE]),
-      clockIn: formatTime(row[cols.CLOCK_IN]),
-      clockOut: formatTime(row[cols.CLOCK_OUT]),
-      breakMinutes: row[cols.BREAK_MINUTES],
-      workType: row[cols.WORK_TYPE],
-      actualHours: row[cols.ACTUAL_HOURS],
-      overtimeHours: row[cols.OVERTIME_HOURS],
-      nightHours: row[cols.NIGHT_HOURS],
-      holidayHours: row[cols.HOLIDAY_HOURS],
-      note: row[cols.NOTE]
-    }))
-    .sort((a, b) => new Date(a.date) - new Date(b.date));
-}
+// ========================================
+// 手修正（変更履歴を残す）
+// ========================================
 
 /**
- * 今日の勤怠状況を取得
+ * 勤怠記録を手動で作成・修正する。
+ * @param {Object} editor ログイン者
+ * @param {Object} data {employeeId?, date, clockIn, clockOut, breakMinutes?, note?, reason?}
  */
-function getTodayAttendanceStatus(employeeId) {
-  const today = formatDate(getToday());
-  const record = getAttendanceRecord(employeeId, today);
-  
-  if (!record) {
-    return { status: 'not_clocked_in', message: '未出勤' };
+function updateAttendanceManual_(editor, data) {
+  const input = data || {};
+  const targetId = input.employeeId ? normalizeId_(input.employeeId) : editor.id;
+  const target = getEmployeeById_(targetId);
+  if (!target) throw new AppError_('従業員が見つかりません', 'EMPLOYEE_NOT_FOUND');
+  if (!sameId_(editor.id, target.id) && !isAdmin_(editor)) {
+    throw new AppError_('他の従業員の勤怠を修正する権限がありません', 'NO_PERMISSION');
   }
-  
-  if (record.clockIn && !record.clockOut) {
-    return { 
-      status: 'working', 
-      message: '勤務中',
-      clockIn: record.clockIn
-    };
+
+  const date = normalizeYmd_(input.date);
+  if (!date) throw new AppError_('日付が正しくありません', 'INVALID_INPUT');
+  if (date > todayYmd_()) throw new AppError_('未来の日付の勤怠は登録できません', 'INVALID_INPUT');
+  if (!isValidClockTime_(input.clockIn) || !isValidClockTime_(input.clockOut)) {
+    throw new AppError_('出勤・退勤時刻は HH:mm 形式で入力してください', 'INVALID_INPUT');
   }
-  
-  if (record.clockIn && record.clockOut) {
-    return { 
-      status: 'clocked_out', 
-      message: '退勤済み',
-      clockIn: record.clockIn,
-      clockOut: record.clockOut,
-      actualHours: record.actualHours
-    };
+  const clockIn = toHm_(input.clockIn);
+  const clockOut = toHm_(input.clockOut);
+  const hasBreak = input.breakMinutes !== undefined && input.breakMinutes !== null && input.breakMinutes !== '';
+  const breakInput = hasBreak ? Number(input.breakMinutes) : null;
+  if (hasBreak && (!Number.isInteger(breakInput) || breakInput < 0 || breakInput > 1440)) {
+    throw new AppError_('休憩時間は0〜1440の整数（分）で入力してください', 'INVALID_INPUT');
   }
-  
-  return { status: 'unknown', message: '不明' };
+  const reason = sanitizeText_(input.reason, 200);
+  const note = input.note === undefined ? undefined : sanitizeText_(input.note, 200);
+
+  return withLock_(function() {
+    const cols = COLUMNS.ATTENDANCE;
+    const existing = findAttendance_(target.id, date);
+    const pattern = getWorkPattern_(target.workPatternId);
+    const now = formatDateTime_(new Date());
+
+    if (existing) {
+      const breakMinutes = hasBreak ? breakInput : existing.breakMinutes;
+      const times = computeAttendanceTimes_(target, clockIn, clockOut, breakMinutes, 0, existing.scheduledMinutes);
+      const row = copyRow_(existing.row, ATTENDANCE_COLUMN_COUNT_);
+      row[cols.CLOCK_IN] = clockIn;
+      row[cols.CLOCK_OUT] = clockOut;
+      row[cols.BREAK_MINUTES] = breakMinutes;
+      if (note !== undefined) row[cols.NOTE] = note;
+      applyTimesToRow_(row, existing, times, existing.workType);
+      row[cols.PUNCH_METHOD] = '手動';
+      row[cols.UPDATED_AT] = now;
+      writeRow_(SHEET_NAMES.ATTENDANCE, existing.rowIndex, row);
+
+      const changes = [
+        ['出勤', existing.clockIn, clockIn],
+        ['退勤', existing.clockOut, clockOut],
+        ['休憩(分)', existing.breakMinutes, breakMinutes],
+        ['備考', existing.note, note === undefined ? existing.note : note]
+      ].filter(function(c) { return String(c[1]) !== String(c[2]); });
+      appendAuditLog_(existing.recordId, target.id, date, editor.id, changes, reason);
+      return { recordId: existing.recordId, created: false };
+    }
+
+    const breakMinutes = hasBreak ? breakInput : (pattern ? pattern.breakMinutes : 60);
+    const times = computeAttendanceTimes_(target, clockIn, clockOut, breakMinutes, 0, 0);
+    const workType = isWorkingDay_(date) ? WORK_TYPES.NORMAL : WORK_TYPES.HOLIDAY_WORK;
+    const recordId = generateId_('ATT');
+    const row = [
+      recordId,
+      target.id,
+      date,
+      clockIn,
+      clockOut,
+      breakMinutes,
+      target.workPatternId,
+      workType,
+      pattern ? pattern.scheduledHours : '8:00',
+      '', '', '', '',
+      note || '',
+      '手動',
+      now
+    ];
+    applyTimesToRow_(row, null, times, workType);
+    appendRow_(SHEET_NAMES.ATTENDANCE, row);
+    appendAuditLog_(recordId, target.id, date, editor.id, [['新規作成', '', clockIn + '-' + clockOut]], reason);
+    return { recordId: recordId, created: true };
+  });
+}
+
+/** 勤怠修正履歴に追記する（修正前の値を残し、改ざんを追跡できるようにする） */
+function appendAuditLog_(recordId, employeeId, date, editorId, changes, reason) {
+  if (!changes || changes.length === 0) return;
+  const sheet = ensureSheet_(SHEET_NAMES.AUDIT_LOG, SHEET_HEADERS.AUDIT_LOG);
+  const timestamp = formatDateTime_(new Date());
+  const rows = changes.map(function(c) {
+    return [timestamp, recordId, employeeId, date, editorId, c[0], String(c[1]), String(c[2]), reason || ''];
+  });
+  sheet.getRange(sheet.getLastRow() + 1, 1, rows.length, rows[0].length).setValues(rows);
 }
