@@ -3,3 +3,6 @@
 !*.html
 !appsscript.json
 !.clasp.json
+tests/**
+node_modules/**
+.github/**

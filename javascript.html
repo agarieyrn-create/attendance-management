@@ -2,14 +2,20 @@
 // ========================================
 // Global Variables
 // ========================================
+var TOKEN_STORAGE_KEY = 'attendance.sessionToken';
+var CACHE_DURATION = 5 * 60 * 1000;
+
+var authToken = null;
+var authMethod = null;
 var currentEmployee = null;
 var dashboardData = null;
+var cacheTimestamp = null;
 var leaveTypesCache = null;
 var pendingRequestsCache = null;
-var employeesCache = null;
-var workPatternsCache = null;
-var cacheTimestamp = null;
-var CACHE_DURATION = 5 * 60 * 1000;
+var currentApprovalRequest = null;
+var documentCache = {};
+var loadingCount = 0;
+var passwordChangeRequired = false;
 
 // ========================================
 // Initialization
@@ -19,22 +25,24 @@ document.addEventListener('DOMContentLoaded', function() {
 });
 
 function initializeApp() {
-  // 初期データをキャッシュに設定
-  if (typeof INITIAL_DATA !== 'undefined') {
-    if (INITIAL_DATA.employees && INITIAL_DATA.employees.length > 0) {
-      employeesCache = INITIAL_DATA.employees;
-    }
-    if (INITIAL_DATA.workPatterns && INITIAL_DATA.workPatterns.length > 0) {
-      workPatternsCache = INITIAL_DATA.workPatterns;
-    }
-    if (INITIAL_DATA.leaveTypes && INITIAL_DATA.leaveTypes.length > 0) {
-      leaveTypesCache = INITIAL_DATA.leaveTypes;
-    }
-  }
-  
   setupEventListeners();
   setTodayDate();
-  loadEmployeeList();
+  authToken = loadToken();
+  restoreSession();
+}
+
+/** 既存のセッション（Google 認証または保存済みトークン）を確認する */
+function restoreSession() {
+  callApi('apiGetSession', [], function(session) {
+    if (session) {
+      completeLogin(session);
+    } else {
+      clearToken();
+      showLoginScreen();
+    }
+  }, function() {
+    showLoginScreen();
+  }, { silent: true });
 }
 
 // ========================================
@@ -42,8 +50,12 @@ function initializeApp() {
 // ========================================
 function setupEventListeners() {
   // Login
-  document.getElementById('login-btn').addEventListener('click', handleLogin);
+  document.getElementById('login-form').addEventListener('submit', handleLogin);
   document.getElementById('logout-btn').addEventListener('click', handleLogout);
+  document.getElementById('change-password-btn').addEventListener('click', function() {
+    openPasswordModal(false);
+  });
+  document.getElementById('password-form').addEventListener('submit', handlePasswordChange);
 
   // Navigation
   document.getElementById('menu-toggle').addEventListener('click', toggleSidebar);
@@ -66,9 +78,11 @@ function setupEventListeners() {
   document.getElementById('cancel-leave-btn').addEventListener('click', hideLeaveForm);
   document.getElementById('leave-form').addEventListener('submit', handleLeaveSubmit);
   document.getElementById('leave-unit').addEventListener('change', handleLeaveUnitChange);
+  document.getElementById('leave-type').addEventListener('change', handleLeaveTypeChange);
   document.getElementById('leave-start').addEventListener('change', function() {
     var endDate = document.getElementById('leave-end');
-    if (!endDate.value || endDate.value < this.value) {
+    var unit = document.getElementById('leave-unit').value;
+    if (!endDate.value || endDate.value < this.value || unit !== '全日') {
       endDate.value = this.value;
     }
   });
@@ -85,13 +99,10 @@ function setupEventListeners() {
     }, 300);
   });
 
-  // Modal
-  var modalCloseButtons = document.querySelectorAll('.modal-close');
-  for (var j = 0; j < modalCloseButtons.length; j++) {
-    modalCloseButtons[j].addEventListener('click', function() {
-      closeModal();
-      closeDocumentModal();
-    });
+  // Approval modal
+  var approvalClose = document.querySelector('#approval-modal .modal-close');
+  if (approvalClose) {
+    approvalClose.addEventListener('click', closeModal);
   }
   document.getElementById('approve-btn').addEventListener('click', function() {
     handleApproval(true);
@@ -100,17 +111,121 @@ function setupEventListeners() {
     handleApproval(false);
   });
 
+  // data-close 属性を持つボタンで対象モーダルを閉じる
+  document.addEventListener('click', function(e) {
+    var closer = e.target.closest ? e.target.closest('[data-close]') : null;
+    if (closer) {
+      closeModalById(closer.getAttribute('data-close'));
+    }
+  });
+
+  // 承認待ち一覧・従業員一覧のボタン（イベント委譲。インラインの onclick に値を埋め込まない）
+  document.getElementById('pending-requests-body').addEventListener('click', function(e) {
+    var btn = e.target.closest ? e.target.closest('button[data-request-id]') : null;
+    if (btn) {
+      openApprovalModal(btn.getAttribute('data-request-id'));
+    }
+  });
+  document.getElementById('employees-body').addEventListener('click', function(e) {
+    var btn = e.target.closest ? e.target.closest('button[data-reset-id]') : null;
+    if (btn) {
+      handleResetPassword(btn.getAttribute('data-reset-id'), btn.getAttribute('data-reset-name'));
+    }
+  });
+
   // Close sidebar on mobile when clicking outside
   document.addEventListener('click', function(e) {
     var sidebar = document.getElementById('sidebar');
     var menuToggle = document.getElementById('menu-toggle');
-    if (window.innerWidth <= 768 && 
-        !sidebar.contains(e.target) && 
+    if (window.innerWidth <= 768 &&
+        !sidebar.contains(e.target) &&
         !menuToggle.contains(e.target) &&
         sidebar.classList.contains('open')) {
       sidebar.classList.remove('open');
     }
   });
+}
+
+// ========================================
+// Server Communication
+// ========================================
+
+/**
+ * サーバー API を呼び出す。
+ * レスポンスは {success, message, data, errorCode}。
+ * @param {string} name api* 関数名
+ * @param {Array} args トークン以外の引数
+ * @param {function} onSuccess data を受け取る
+ * @param {function} [onFailure] エラーレスポンスまたは例外を受け取る
+ * @param {Object} [options] {noToken: true, silent: true}
+ */
+function callApi(name, args, onSuccess, onFailure, options) {
+  var opts = options || {};
+  showLoading();
+
+  var runner = google.script.run
+    .withSuccessHandler(function(response) {
+      hideLoading();
+      if (!response || response.success !== true) {
+        var res = response || { message: 'サーバーから応答がありませんでした', errorCode: 'NO_RESPONSE' };
+        if (res.errorCode === 'UNAUTHENTICATED' && name !== 'apiGetSession') {
+          handleSessionExpired();
+          return;
+        }
+        if (!opts.silent) {
+          showToast(res.message || 'エラーが発生しました', 'error');
+        }
+        if (onFailure) onFailure(res);
+        return;
+      }
+      if (onSuccess) onSuccess(response.data);
+    })
+    .withFailureHandler(function(error) {
+      hideLoading();
+      console.error(name + ' error:', error);
+      if (!opts.silent) {
+        showToast('通信エラーが発生しました。再度お試しください', 'error');
+      }
+      if (onFailure) onFailure({ message: String(error && error.message || error), errorCode: 'NETWORK' });
+    });
+
+  var callArgs = opts.noToken ? args : [authToken].concat(args);
+  runner[name].apply(runner, callArgs);
+}
+
+function handleSessionExpired() {
+  clearToken();
+  resetClientState();
+  showLoginScreen();
+  showLoginMessage('セッションの有効期限が切れました。再度ログインしてください', 'error');
+}
+
+// ========================================
+// Token Storage（保存できない環境でも動くように try/catch）
+// ========================================
+function loadToken() {
+  try {
+    return window.sessionStorage.getItem(TOKEN_STORAGE_KEY);
+  } catch (e) {
+    return null;
+  }
+}
+
+function saveToken(token) {
+  authToken = token || null;
+  try {
+    if (token) {
+      window.sessionStorage.setItem(TOKEN_STORAGE_KEY, token);
+    } else {
+      window.sessionStorage.removeItem(TOKEN_STORAGE_KEY);
+    }
+  } catch (e) {
+    // メモリ上のトークンのみで続行
+  }
+}
+
+function clearToken() {
+  saveToken(null);
 }
 
 // ========================================
@@ -126,600 +241,147 @@ function invalidateCache() {
   cacheTimestamp = null;
 }
 
-// ========================================
-// Server Communication Functions
-// ========================================
-function loadEmployeeList() {
-  // キャッシュがあればそれを使用
-  if (employeesCache && employeesCache.length > 0) {
-    populateEmployeeSelect(employeesCache);
-    return;
-  }
-
-  showLoading();
-  
-  google.script.run
-    .withSuccessHandler(function(employees) {
-      hideLoading();
-      
-      if (!employees || !Array.isArray(employees) || employees.length === 0) {
-        console.error('従業員データが取得できませんでした:', employees);
-        showToast('従業員データの取得に失敗しました', 'error');
-        return;
-      }
-      
-      employeesCache = employees;
-      populateEmployeeSelect(employees);
-    })
-    .withFailureHandler(function(error) {
-      hideLoading();
-      console.error('Error loading employees:', error);
-      showToast('従業員リストの読み込みに失敗しました', 'error');
-    })
-    .testGetEmployeesForWeb();
-}
-
-function populateEmployeeSelect(employees) {
-  var select = document.getElementById('employee-select');
-  var fragment = document.createDocumentFragment();
-  
-  var defaultOption = document.createElement('option');
-  defaultOption.value = '';
-  defaultOption.textContent = '選択してください';
-  fragment.appendChild(defaultOption);
-  
-  for (var i = 0; i < employees.length; i++) {
-    var emp = employees[i];
-    var option = document.createElement('option');
-    option.value = emp.id;
-    option.textContent = emp.name + ' (' + emp.department + ')';
-    fragment.appendChild(option);
-  }
-  
-  select.innerHTML = '';
-  select.appendChild(fragment);
-}
-
-function loadDashboard() {
-  if (!currentEmployee) return;
-  
-  // キャッシュが有効ならそれを使用
-  if (dashboardData && isCacheValid()) {
-    renderDashboard(dashboardData);
-    return;
-  }
-  
-  showLoading();
-  
-  google.script.run
-    .withSuccessHandler(function(data) {
-      hideLoading();
-      
-      if (!data) {
-        showToast('ダッシュボードデータの取得に失敗しました', 'error');
-        return;
-      }
-      
-      dashboardData = data;
-      cacheTimestamp = Date.now();
-      renderDashboard(data);
-    })
-    .withFailureHandler(function(error) {
-      hideLoading();
-      console.error('Error loading dashboard:', error);
-      showToast('ダッシュボードの読み込みに失敗しました', 'error');
-    })
-    .getDashboardData(currentEmployee.id);
-}
-
-function renderDashboard(data) {
-  // Update punch status
-  if (data.today && data.today.status) {
-    updatePunchStatus(data.today.status);
-  }
-  
-  // Update summary cards
-  if (data.overtime) {
-    var monthlyOvertimeEl = document.getElementById('monthly-overtime');
-    monthlyOvertimeEl.textContent = data.overtime.monthly && data.overtime.monthly.overtime ? data.overtime.monthly.overtime : '--:--';
-    
-    var agreementStatusEl = document.getElementById('agreement-status');
-    var status = data.overtime.status || '--';
-    agreementStatusEl.textContent = status;
-    agreementStatusEl.className = 'summary-value';
-    if (status === '警告') {
-      agreementStatusEl.classList.add('text-warning');
-    } else if (status === '超過') {
-      agreementStatusEl.classList.add('text-danger');
-    } else if (status === '正常') {
-      agreementStatusEl.classList.add('text-success');
-    }
-  }
-  
-  // Update leave balance
-  if (data.leaveBalance && Array.isArray(data.leaveBalance)) {
-    var paidLeave = null;
-    for (var i = 0; i < data.leaveBalance.length; i++) {
-      if (data.leaveBalance[i].leaveTypeId === 'LEAVE001') {
-        paidLeave = data.leaveBalance[i];
-        break;
-      }
-    }
-    if (paidLeave) {
-      document.getElementById('leave-remaining').textContent = paidLeave.remaining + ' 日';
-    }
-  }
-  
-  // Update recent attendance
-  if (data.recentAttendance) {
-    updateRecentAttendance(data.recentAttendance);
-  }
-  
-  // Update pending badge
-  if (data.pendingRequests) {
-    pendingRequestsCache = data.pendingRequests;
-    var badge = document.getElementById('pending-badge');
-    var count = data.pendingRequests.length;
-    badge.textContent = count;
-    if (count === 0) {
-      badge.classList.add('hidden');
-    } else {
-      badge.classList.remove('hidden');
-    }
-  }
-}
-
-function handleClockIn() {
-  if (!currentEmployee) return;
-  
-  showLoading();
-  document.getElementById('clock-in-btn').disabled = true;
-  
-  google.script.run
-    .withSuccessHandler(function(result) {
-      hideLoading();
-      
-      if (result && result.success) {
-        showToast('出勤打刻が完了しました', 'success');
-        showPunchMessage('出勤打刻が完了しました', 'success');
-        invalidateCache();
-        loadDashboard();
-      } else {
-        var message = result && result.message ? result.message : '出勤打刻に失敗しました';
-        showToast(message, 'error');
-        showPunchMessage(message, 'error');
-        document.getElementById('clock-in-btn').disabled = false;
-      }
-    })
-    .withFailureHandler(function(error) {
-      hideLoading();
-      console.error('Clock in error:', error);
-      showToast('出勤打刻に失敗しました', 'error');
-      showPunchMessage('出勤打刻に失敗しました', 'error');
-      document.getElementById('clock-in-btn').disabled = false;
-    })
-    .clockIn(currentEmployee.id, 'Web', '');
-}
-
-function handleClockOut() {
-  if (!currentEmployee) return;
-  
-  showLoading();
-  document.getElementById('clock-out-btn').disabled = true;
-  
-  google.script.run
-    .withSuccessHandler(function(result) {
-      hideLoading();
-      
-      if (result && result.success) {
-        showToast('退勤打刻が完了しました', 'success');
-        showPunchMessage('退勤打刻が完了しました', 'success');
-        invalidateCache();
-        loadDashboard();
-      } else {
-        var message = result && result.message ? result.message : '退勤打刻に失敗しました';
-        showToast(message, 'error');
-        showPunchMessage(message, 'error');
-        document.getElementById('clock-out-btn').disabled = false;
-      }
-    })
-    .withFailureHandler(function(error) {
-      hideLoading();
-      console.error('Clock out error:', error);
-      showToast('退勤打刻に失敗しました', 'error');
-      showPunchMessage('退勤打刻に失敗しました', 'error');
-      document.getElementById('clock-out-btn').disabled = false;
-    })
-    .clockOut(currentEmployee.id, 'Web', '');
-}
-
-function loadAttendanceData() {
-  if (!currentEmployee) return;
-  
-  var monthInput = document.getElementById('attendance-month');
-  if (!monthInput.value) {
-    var now = new Date();
-    var year = now.getFullYear();
-    var month = String(now.getMonth() + 1).padStart(2, '0');
-    monthInput.value = year + '-' + month;
-  }
-  
-  var yearMonth = monthInput.value.replace('-', '/');
-  
-  showLoading();
-  
-  google.script.run
-    .withSuccessHandler(function(records) {
-      hideLoading();
-      
-      if (!records) {
-        records = [];
-      }
-      
-      renderAttendanceTable(records, yearMonth);
-      calculateMonthlyStats(records);
-    })
-    .withFailureHandler(function(error) {
-      hideLoading();
-      console.error('Error loading attendance:', error);
-      showToast('勤怠データの読み込みに失敗しました', 'error');
-    })
-    .getMonthlyAttendance(currentEmployee.id, yearMonth);
-}
-
-function loadLeaveData() {
-  if (!currentEmployee) return;
-  
-  showLoading();
-  
-  // 休暇種類はキャッシュを使用
-  if (leaveTypesCache && leaveTypesCache.length > 0) {
-    populateLeaveTypeSelect(leaveTypesCache);
-    loadLeaveRequests();
-  } else {
-    google.script.run
-      .withSuccessHandler(function(leaveTypes) {
-        leaveTypesCache = leaveTypes;
-        populateLeaveTypeSelect(leaveTypes);
-        loadLeaveRequests();
-      })
-      .withFailureHandler(function(error) {
-        hideLoading();
-        console.error('Error loading leave types:', error);
-        showToast('休暇種類の読み込みに失敗しました', 'error');
-      })
-      .getAllLeaveTypes();
-  }
-}
-
-function loadLeaveRequests() {
-  google.script.run
-    .withSuccessHandler(function(requests) {
-      hideLoading();
-      renderLeaveRequests(requests);
-    })
-    .withFailureHandler(function(error) {
-      hideLoading();
-      console.error('Error loading leave requests:', error);
-      showToast('休暇申請履歴の読み込みに失敗しました', 'error');
-    })
-    .getEmployeeLeaveRequests(currentEmployee.id, null);
-}
-
-function populateLeaveTypeSelect(leaveTypes) {
-  var select = document.getElementById('leave-type');
-  var fragment = document.createDocumentFragment();
-  
-  var defaultOption = document.createElement('option');
-  defaultOption.value = '';
-  defaultOption.textContent = '選択してください';
-  fragment.appendChild(defaultOption);
-  
-  if (leaveTypes && Array.isArray(leaveTypes)) {
-    for (var i = 0; i < leaveTypes.length; i++) {
-      var type = leaveTypes[i];
-      var option = document.createElement('option');
-      option.value = type.id;
-      option.textContent = type.name;
-      option.dataset.allowHalfDay = type.allowHalfDay ? 'true' : 'false';
-      option.dataset.allowHourly = type.allowHourly ? 'true' : 'false';
-      fragment.appendChild(option);
-    }
-  }
-  
-  select.innerHTML = '';
-  select.appendChild(fragment);
-}
-
-function loadLeaveBalanceData() {
-  if (!currentEmployee) return;
-  
-  var year = new Date().getFullYear();
-  
-  showLoading();
-  
-  google.script.run
-    .withSuccessHandler(function(balances) {
-      hideLoading();
-      renderLeaveBalance(balances);
-    })
-    .withFailureHandler(function(error) {
-      hideLoading();
-      console.error('Error loading leave balance:', error);
-      showToast('休暇残数の読み込みに失敗しました', 'error');
-    })
-    .getAllLeaveBalances(currentEmployee.id, year);
-}
-
-function loadOvertimeData() {
-  if (!currentEmployee) return;
-  
-  showLoading();
-  
-  google.script.run
-    .withSuccessHandler(function(summary) {
-      hideLoading();
-      
-      if (summary) {
-        renderOvertimeSummary(summary);
-      }
-    })
-    .withFailureHandler(function(error) {
-      hideLoading();
-      console.error('Error loading overtime data:', error);
-      showToast('残業データの読み込みに失敗しました', 'error');
-    })
-    .getOvertimeSummary(currentEmployee.id);
-}
-
-function loadPendingRequests() {
-  if (!currentEmployee) return;
-  
-  showLoading();
-  
-  google.script.run
-    .withSuccessHandler(function(requests) {
-      hideLoading();
-      pendingRequestsCache = requests;
-      renderPendingRequests(requests);
-    })
-    .withFailureHandler(function(error) {
-      hideLoading();
-      console.error('Error loading pending requests:', error);
-      showToast('承認待ち申請の読み込みに失敗しました', 'error');
-    })
-    .getPendingLeaveRequests(currentEmployee.id);
-}
-
-function loadAdminData() {
-  if (!currentEmployee) return;
-  
-  showLoading();
-  
-  // キャッシュがあればそれを使用
-  if (employeesCache && employeesCache.length > 0) {
-    hideLoading();
-    renderEmployeesTable(employeesCache);
-  } else {
-    google.script.run
-      .withSuccessHandler(function(employees) {
-        hideLoading();
-        employeesCache = employees;
-        renderEmployeesTable(employees);
-      })
-      .withFailureHandler(function(error) {
-        hideLoading();
-        console.error('Error loading admin data:', error);
-        showToast('管理者データの読み込みに失敗しました', 'error');
-      })
-      .getActiveEmployees();
-  }
-}
-
-function submitLeaveRequest(leaveTypeId, startDate, endDate, unit, hours, reason) {
-  showLoading();
-  
-  google.script.run
-    .withSuccessHandler(function(result) {
-      hideLoading();
-      
-      if (result && result.success) {
-        showToast('休暇申請が完了しました', 'success');
-        hideLeaveForm();
-        loadLeaveData();
-      } else {
-        var message = result && result.message ? result.message : '休暇申請に失敗しました';
-        showToast(message, 'error');
-      }
-    })
-    .withFailureHandler(function(error) {
-      hideLoading();
-      console.error('Leave request error:', error);
-      showToast('休暇申請に失敗しました', 'error');
-    })
-    .createLeaveRequest(currentEmployee.id, leaveTypeId, startDate, endDate, unit, hours, reason);
-}
-
-function approveRequest(requestId, comment) {
-  showLoading();
-  
-  google.script.run
-    .withSuccessHandler(function(result) {
-      hideLoading();
-      
-      if (result && result.success) {
-        showToast('承認しました', 'success');
-        closeModal();
-        invalidateCache();
-        loadPendingRequests();
-        loadDashboard();
-      } else {
-        var message = result && result.message ? result.message : '承認に失敗しました';
-        showToast(message, 'error');
-      }
-    })
-    .withFailureHandler(function(error) {
-      hideLoading();
-      console.error('Approve error:', error);
-      showToast('承認に失敗しました', 'error');
-    })
-    .approveLeaveRequest(requestId, currentEmployee.id, comment);
-}
-
-function rejectRequest(requestId, comment) {
-  showLoading();
-  
-  google.script.run
-    .withSuccessHandler(function(result) {
-      hideLoading();
-      
-      if (result && result.success) {
-        showToast('却下しました', 'success');
-        closeModal();
-        invalidateCache();
-        loadPendingRequests();
-        loadDashboard();
-      } else {
-        var message = result && result.message ? result.message : '却下に失敗しました';
-        showToast(message, 'error');
-      }
-    })
-    .withFailureHandler(function(error) {
-      hideLoading();
-      console.error('Reject error:', error);
-      showToast('却下に失敗しました', 'error');
-    })
-    .rejectLeaveRequest(requestId, currentEmployee.id, comment);
-}
-
-// ========================================
-// Login/Logout
-// ========================================
-function handleLogin() {
-  var employeeId = document.getElementById('employee-select').value;
-  if (!employeeId) {
-    showToast('社員を選択してください', 'warning');
-    return;
-  }
-
-  // キャッシュから従業員を検索
-  if (employeesCache && employeesCache.length > 0) {
-    currentEmployee = null;
-    for (var i = 0; i < employeesCache.length; i++) {
-      if (employeesCache[i].id === employeeId) {
-        currentEmployee = employeesCache[i];
-        break;
-      }
-    }
-    
-    if (currentEmployee) {
-      completeLogin();
-    } else {
-      showToast('従業員情報が見つかりません', 'error');
-    }
-    return;
-  }
-
-  // キャッシュがない場合はサーバーから取得
-  showLoading();
-  
-  google.script.run
-    .withSuccessHandler(function(employees) {
-      hideLoading();
-      
-      if (!employees || !Array.isArray(employees)) {
-        showToast('ログインに失敗しました', 'error');
-        return;
-      }
-      
-      employeesCache = employees;
-      
-      currentEmployee = null;
-      for (var i = 0; i < employees.length; i++) {
-        if (employees[i].id === employeeId) {
-          currentEmployee = employees[i];
-          break;
-        }
-      }
-      
-      if (currentEmployee) {
-        completeLogin();
-      } else {
-        showToast('従業員情報が見つかりません', 'error');
-      }
-    })
-    .withFailureHandler(function(error) {
-      hideLoading();
-      console.error('Login error:', error);
-      showToast('ログインに失敗しました', 'error');
-    })
-    .getActiveEmployees();
-}
-
-function completeLogin() {
-  document.getElementById('current-user').textContent = currentEmployee.name;
-  
-  // Show/hide menu items based on role
-  updateMenuVisibility();
-  
-  // Switch to main screen
-  document.getElementById('login-screen').classList.remove('active');
-  document.getElementById('main-screen').classList.add('active');
-  
-  // Load dashboard
-  loadDashboard();
-}
-
-function handleLogout() {
+function resetClientState() {
   currentEmployee = null;
+  authMethod = null;
   dashboardData = null;
   pendingRequestsCache = null;
   cacheTimestamp = null;
-  
+  leaveTypesCache = null;
+  documentCache = {};
+}
+
+// ========================================
+// Login / Logout
+// ========================================
+function showLoginScreen() {
   document.getElementById('main-screen').classList.remove('active');
   document.getElementById('login-screen').classList.add('active');
-  document.getElementById('employee-select').value = '';
-  
-  // Reset to dashboard
-  var navItems = document.querySelectorAll('.nav-item');
-  for (var i = 0; i < navItems.length; i++) {
-    navItems[i].classList.remove('active');
-    if (navItems[i].dataset.page === 'dashboard') {
-      navItems[i].classList.add('active');
-    }
+  document.getElementById('login-password').value = '';
+}
+
+function showLoginMessage(message, type) {
+  var el = document.getElementById('login-message');
+  el.textContent = message || '';
+  el.className = 'login-message' + (type ? ' ' + type : '');
+}
+
+function handleLogin(e) {
+  e.preventDefault();
+  var employeeId = document.getElementById('login-employee-id').value.trim();
+  var password = document.getElementById('login-password').value;
+  if (!employeeId || !password) {
+    showLoginMessage('社員IDとパスワードを入力してください', 'error');
+    return;
   }
-  
-  var pages = document.querySelectorAll('.page');
-  for (var j = 0; j < pages.length; j++) {
-    pages[j].classList.remove('active');
-    if (pages[j].id === 'page-dashboard') {
-      pages[j].classList.add('active');
-    }
+
+  showLoginMessage('');
+  document.getElementById('login-btn').disabled = true;
+
+  callApi('apiLogin', [employeeId, password], function(session) {
+    document.getElementById('login-btn').disabled = false;
+    document.getElementById('login-password').value = '';
+    saveToken(session.token);
+    completeLogin(session);
+  }, function(res) {
+    document.getElementById('login-btn').disabled = false;
+    showLoginMessage(res.message || 'ログインに失敗しました', 'error');
+  }, { noToken: true, silent: true });
+}
+
+function completeLogin(session) {
+  currentEmployee = session.employee;
+  authMethod = session.authMethod;
+  if (session.token) {
+    saveToken(session.token);
   }
+
+  document.getElementById('current-user').textContent = currentEmployee.name;
+  // Google 認証の場合はログアウトしても再訪問時に自動ログインするため、ボタンを隠す
+  document.getElementById('logout-btn').classList.toggle('hidden', authMethod === 'google');
+  updateMenuVisibility();
+
+  document.getElementById('login-screen').classList.remove('active');
+  document.getElementById('main-screen').classList.add('active');
+  showLoginMessage('');
+
+  navigateTo('dashboard');
+
+  if (session.mustChangePassword) {
+    openPasswordModal(true);
+  }
+}
+
+function handleLogout() {
+  var token = authToken;
+  if (token) {
+    callApi('apiLogout', [], null, null, { silent: true });
+  }
+  clearToken();
+  resetClientState();
+  showLoginScreen();
+  document.getElementById('login-employee-id').value = '';
 }
 
 function updateMenuVisibility() {
   var role = currentEmployee.role;
-  
-  // Manager menu items
+
   var managerItems = document.querySelectorAll('.manager-only');
   for (var i = 0; i < managerItems.length; i++) {
-    if (role === 'admin' || role === 'manager') {
-      managerItems[i].classList.remove('hidden');
-    } else {
-      managerItems[i].classList.add('hidden');
-    }
+    managerItems[i].classList.toggle('hidden', !(role === 'admin' || role === 'manager'));
   }
-  
-  // Admin menu items
+
   var adminItems = document.querySelectorAll('.admin-only');
   for (var j = 0; j < adminItems.length; j++) {
-    if (role === 'admin') {
-      adminItems[j].classList.remove('hidden');
-    } else {
-      adminItems[j].classList.add('hidden');
-    }
+    adminItems[j].classList.toggle('hidden', role !== 'admin');
   }
+}
+
+// ========================================
+// Password
+// ========================================
+function openPasswordModal(required) {
+  passwordChangeRequired = !!required;
+  document.getElementById('password-form').reset();
+  document.getElementById('current-password-group').classList.toggle('hidden', authMethod === 'google');
+  document.getElementById('password-modal-message').textContent = required
+    ? '一時パスワードでログインしています。新しいパスワードを設定してください。'
+    : '';
+  document.getElementById('password-modal').classList.add('active');
+}
+
+function handlePasswordChange(e) {
+  e.preventDefault();
+  var current = document.getElementById('current-password').value;
+  var next = document.getElementById('new-password').value;
+  var confirmValue = document.getElementById('new-password-confirm').value;
+
+  if (next !== confirmValue) {
+    showToast('新しいパスワードが一致しません', 'warning');
+    return;
+  }
+
+  callApi('apiChangePassword', [current, next], function(result) {
+    if (result && result.token) {
+      saveToken(result.token);
+    }
+    passwordChangeRequired = false;
+    closeModalById('password-modal');
+    showToast('パスワードを変更しました', 'success');
+  });
+}
+
+function handleResetPassword(employeeId, employeeName) {
+  if (!window.confirm(employeeName + 'さんの一時パスワードを発行しますか？\n現在のパスワードは使えなくなります。')) {
+    return;
+  }
+  callApi('apiResetPassword', [employeeId], function(result) {
+    document.getElementById('reset-result-target').textContent =
+      result.employeeName + '（' + result.employeeId + '）さんの一時パスワード:';
+    document.getElementById('reset-result-password').textContent = result.temporaryPassword;
+    document.getElementById('reset-result-modal').classList.add('active');
+    loadAdminData();
+  });
 }
 
 // ========================================
@@ -735,38 +397,26 @@ function toggleSidebar() {
 }
 
 function navigateTo(page) {
-  // Update nav items
   var navItems = document.querySelectorAll('.nav-item');
   for (var i = 0; i < navItems.length; i++) {
-    if (navItems[i].dataset.page === page) {
-      navItems[i].classList.add('active');
-    } else {
-      navItems[i].classList.remove('active');
-    }
+    navItems[i].classList.toggle('active', navItems[i].dataset.page === page);
   }
-  
-  // Update pages
+
   var pages = document.querySelectorAll('.page');
   for (var j = 0; j < pages.length; j++) {
-    if (pages[j].id === 'page-' + page) {
-      pages[j].classList.add('active');
-    } else {
-      pages[j].classList.remove('active');
-    }
+    pages[j].classList.toggle('active', pages[j].id === 'page-' + page);
   }
-  
-  // Close sidebar on mobile
+
   if (window.innerWidth <= 768) {
     document.getElementById('sidebar').classList.remove('open');
   }
-  
-  // Load page data
+
   loadPageData(page);
 }
 
 function loadPageData(page) {
   if (!currentEmployee) return;
-  
+
   switch (page) {
     case 'dashboard':
       loadDashboard();
@@ -784,7 +434,6 @@ function loadPageData(page) {
       loadOvertimeData();
       break;
     case 'documents':
-      // 静的ページなので何もしない
       break;
     case 'approval':
       loadPendingRequests();
@@ -798,24 +447,72 @@ function loadPageData(page) {
 // ========================================
 // Dashboard
 // ========================================
+function loadDashboard() {
+  if (!currentEmployee) return;
+
+  if (dashboardData && isCacheValid()) {
+    renderDashboard(dashboardData);
+    return;
+  }
+
+  callApi('apiGetDashboard', [], function(data) {
+    dashboardData = data;
+    cacheTimestamp = Date.now();
+    renderDashboard(data);
+  });
+}
+
+function renderDashboard(data) {
+  if (data.today && data.today.status) {
+    updatePunchStatus(data.today.status);
+  }
+
+  if (data.overtime) {
+    var monthlyOvertimeEl = document.getElementById('monthly-overtime');
+    monthlyOvertimeEl.textContent = data.overtime.monthly && data.overtime.monthly.overtime ? data.overtime.monthly.overtime : '--:--';
+
+    var agreementStatusEl = document.getElementById('agreement-status');
+    var status = data.overtime.isExempt ? '対象外' : (data.overtime.status || '--');
+    agreementStatusEl.textContent = status;
+    agreementStatusEl.className = 'summary-value';
+    if (status === '警告') {
+      agreementStatusEl.classList.add('text-warning');
+    } else if (status === '超過') {
+      agreementStatusEl.classList.add('text-danger');
+    } else if (status === '正常') {
+      agreementStatusEl.classList.add('text-success');
+    }
+  }
+
+  document.getElementById('leave-remaining').textContent =
+    data.paidLeave ? data.paidLeave.remaining + ' 日' : '-- 日';
+
+  var obligationEl = document.getElementById('leave-obligation');
+  var ob = data.leaveObligation;
+  if (ob && ob.applicable) {
+    obligationEl.textContent = '取得義務 ' + ob.takenDays + ' / ' + ob.requiredDays + '日（期限 ' + ob.deadline + '）';
+    obligationEl.className = 'summary-sub' + (ob.shortfallDays > 0 ? ' text-warning' : ' text-success');
+  } else {
+    obligationEl.textContent = '';
+  }
+
+  updateRecentAttendance(data.recentAttendance || []);
+
+  var badge = document.getElementById('pending-badge');
+  var count = data.pendingCount || 0;
+  badge.textContent = count;
+  badge.classList.toggle('hidden', count === 0);
+}
+
 function updatePunchStatus(status) {
   var statusIcon = document.querySelector('.status-icon');
   var statusLabel = document.getElementById('status-label');
   var statusTime = document.getElementById('status-time');
   var clockInBtn = document.getElementById('clock-in-btn');
   var clockOutBtn = document.getElementById('clock-out-btn');
-  
-  // Reset classes
+
   statusIcon.className = 'status-icon';
-  
-  if (!status) {
-    statusLabel.textContent = '不明';
-    statusTime.textContent = '';
-    clockInBtn.disabled = false;
-    clockOutBtn.disabled = true;
-    return;
-  }
-  
+
   switch (status.status) {
     case 'not_clocked_in':
       statusLabel.textContent = '未出勤';
@@ -827,6 +524,7 @@ function updatePunchStatus(status) {
       statusIcon.classList.add('working');
       statusLabel.textContent = '勤務中';
       statusTime.textContent = '出勤: ' + (status.clockIn || '');
+      // 前日から勤務中の場合でも、当日の出勤打刻はできないようにする
       clockInBtn.disabled = true;
       clockOutBtn.disabled = false;
       break;
@@ -848,37 +546,55 @@ function updatePunchStatus(status) {
 function updateRecentAttendance(records) {
   var tbody = document.getElementById('recent-attendance-body');
   var fragment = document.createDocumentFragment();
-  
+
   if (!records || records.length === 0) {
-    var tr = document.createElement('tr');
-    tr.innerHTML = '<td colspan="5" class="text-center">データがありません</td>';
-    fragment.appendChild(tr);
+    fragment.appendChild(createEmptyRow(5, 'データがありません'));
   } else {
-    // Show last 5 records in reverse order (newest first)
     var displayRecords = records.slice().reverse().slice(0, 5);
-    
     for (var i = 0; i < displayRecords.length; i++) {
       var record = displayRecords[i];
-      var tr = document.createElement('tr');
-      tr.innerHTML = 
-        '<td>' + (record.date || '-') + '</td>' +
-        '<td>' + (record.clockIn || '-') + '</td>' +
-        '<td>' + (record.clockOut || '-') + '</td>' +
-        '<td>' + (record.actualHours || '-') + '</td>' +
-        '<td>' + (record.overtimeHours || '-') + '</td>';
-      fragment.appendChild(tr);
+      fragment.appendChild(createRow([
+        record.date || '-',
+        record.clockIn || '-',
+        record.clockOut || '-',
+        record.actualHours || '-',
+        record.overtimeHours || '-'
+      ]));
     }
   }
-  
-  tbody.innerHTML = '';
-  tbody.appendChild(fragment);
+
+  replaceChildren(tbody, fragment);
+}
+
+function handleClockIn() {
+  punch('apiClockIn', 'clock-in-btn', '出勤打刻');
+}
+
+function handleClockOut() {
+  punch('apiClockOut', 'clock-out-btn', '退勤打刻');
+}
+
+function punch(apiName, buttonId, label) {
+  if (!currentEmployee) return;
+  var button = document.getElementById(buttonId);
+  button.disabled = true;
+
+  callApi(apiName, [''], function() {
+    showToast(label + 'が完了しました', 'success');
+    showPunchMessage(label + 'が完了しました', 'success');
+    invalidateCache();
+    loadDashboard();
+  }, function(res) {
+    showPunchMessage(res.message || label + 'に失敗しました', 'error');
+    button.disabled = false;
+  });
 }
 
 function showPunchMessage(message, type) {
   var el = document.getElementById('punch-message');
   el.textContent = message;
   el.className = 'punch-message ' + type;
-  
+
   setTimeout(function() {
     el.textContent = '';
     el.className = 'punch-message';
@@ -888,62 +604,68 @@ function showPunchMessage(message, type) {
 // ========================================
 // Attendance
 // ========================================
+function loadAttendanceData() {
+  if (!currentEmployee) return;
+
+  var monthInput = document.getElementById('attendance-month');
+  if (!monthInput.value) {
+    var now = new Date();
+    monthInput.value = now.getFullYear() + '-' + String(now.getMonth() + 1).padStart(2, '0');
+  }
+  var yearMonth = monthInput.value.replace('-', '/');
+
+  callApi('apiGetMonthlyAttendance', [yearMonth], function(records) {
+    renderAttendanceTable(records || [], yearMonth);
+    calculateMonthlyStats(records || []);
+  });
+}
+
 function renderAttendanceTable(records, yearMonth) {
   var tbody = document.getElementById('attendance-body');
   var fragment = document.createDocumentFragment();
-  
+
   var parts = yearMonth.split('/');
   var year = parseInt(parts[0], 10);
   var month = parseInt(parts[1], 10);
   var daysInMonth = new Date(year, month, 0).getDate();
   var dayNames = ['日', '月', '火', '水', '木', '金', '土'];
-  
-  // レコードをマップに変換して高速検索
+
   var recordMap = {};
-  if (records && Array.isArray(records)) {
-    for (var i = 0; i < records.length; i++) {
-      recordMap[records[i].date] = records[i];
-    }
+  for (var i = 0; i < records.length; i++) {
+    recordMap[records[i].date] = records[i];
   }
-  
+
   for (var day = 1; day <= daysInMonth; day++) {
     var date = new Date(year, month - 1, day);
     var dateStr = year + '/' + String(month).padStart(2, '0') + '/' + String(day).padStart(2, '0');
     var dayOfWeek = date.getDay();
-    var dayName = dayNames[dayOfWeek];
-    
     var record = recordMap[dateStr] || null;
-    
-    var tr = document.createElement('tr');
-    
-    // Weekend styling
+
+    var tr = createRow([
+      dateStr,
+      dayNames[dayOfWeek],
+      record ? (record.workType || '-') : '-',
+      record ? (record.clockIn || '-') : '-',
+      record ? (record.clockOut || '-') : '-',
+      record && record.breakMinutes ? record.breakMinutes + '分' : '-',
+      record ? (record.actualHours || '-') : '-',
+      record ? (record.overtimeHours || '-') : '-',
+      record ? (record.note || '') : ''
+    ]);
+
     if (dayOfWeek === 0 || dayOfWeek === 6) {
       tr.classList.add('weekend');
     }
-    
-    var dayClass = '';
     if (dayOfWeek === 0) {
-      dayClass = 'text-danger';
+      tr.children[1].className = 'text-danger';
     } else if (dayOfWeek === 6) {
-      dayClass = 'text-primary';
+      tr.children[1].className = 'text-primary';
     }
-    
-    tr.innerHTML = 
-      '<td>' + dateStr + '</td>' +
-      '<td class="' + dayClass + '">' + dayName + '</td>' +
-      '<td>' + (record ? (record.workType || '-') : '-') + '</td>' +
-      '<td>' + (record ? (record.clockIn || '-') : '-') + '</td>' +
-      '<td>' + (record ? (record.clockOut || '-') : '-') + '</td>' +
-      '<td>' + (record && record.breakMinutes ? record.breakMinutes + '分' : '-') + '</td>' +
-      '<td>' + (record ? (record.actualHours || '-') : '-') + '</td>' +
-      '<td>' + (record ? (record.overtimeHours || '-') : '-') + '</td>' +
-      '<td>' + (record ? (record.note || '') : '') + '</td>';
-    
+
     fragment.appendChild(tr);
   }
-  
-  tbody.innerHTML = '';
-  tbody.appendChild(fragment);
+
+  replaceChildren(tbody, fragment);
 }
 
 function calculateMonthlyStats(records) {
@@ -951,19 +673,17 @@ function calculateMonthlyStats(records) {
   var actualMinutes = 0;
   var overtimeMinutes = 0;
   var nightMinutes = 0;
-  
-  if (records && Array.isArray(records)) {
-    for (var i = 0; i < records.length; i++) {
-      var record = records[i];
-      if (record.clockIn && record.clockOut) {
-        workDays++;
-        actualMinutes += timeToMinutes(record.actualHours);
-        overtimeMinutes += timeToMinutes(record.overtimeHours);
-        nightMinutes += timeToMinutes(record.nightHours);
-      }
+
+  for (var i = 0; i < records.length; i++) {
+    var record = records[i];
+    if (record.clockIn && record.clockOut) {
+      workDays++;
+      actualMinutes += timeToMinutes(record.actualHours);
+      overtimeMinutes += timeToMinutes(record.overtimeHours);
+      nightMinutes += timeToMinutes(record.nightHours);
     }
   }
-  
+
   document.getElementById('stat-work-days').textContent = workDays + '日';
   document.getElementById('stat-actual-hours').textContent = minutesToTime(actualMinutes);
   document.getElementById('stat-overtime').textContent = minutesToTime(overtimeMinutes);
@@ -973,70 +693,129 @@ function calculateMonthlyStats(records) {
 // ========================================
 // Leave Management
 // ========================================
+function loadLeaveData() {
+  if (!currentEmployee) return;
+
+  if (leaveTypesCache) {
+    populateLeaveTypeSelect(leaveTypesCache);
+    loadLeaveRequests();
+    return;
+  }
+
+  callApi('apiGetLeaveTypes', [], function(leaveTypes) {
+    leaveTypesCache = leaveTypes || [];
+    populateLeaveTypeSelect(leaveTypesCache);
+    loadLeaveRequests();
+  });
+}
+
+function loadLeaveRequests() {
+  callApi('apiGetMyLeaveRequests', [], function(requests) {
+    renderLeaveRequests(requests || []);
+  });
+}
+
+function populateLeaveTypeSelect(leaveTypes) {
+  var select = document.getElementById('leave-type');
+  var fragment = document.createDocumentFragment();
+
+  var defaultOption = document.createElement('option');
+  defaultOption.value = '';
+  defaultOption.textContent = '選択してください';
+  fragment.appendChild(defaultOption);
+
+  for (var i = 0; i < leaveTypes.length; i++) {
+    var type = leaveTypes[i];
+    var option = document.createElement('option');
+    option.value = type.id;
+    option.textContent = type.name;
+    option.dataset.allowHalfDay = type.allowHalfDay ? 'true' : 'false';
+    option.dataset.allowHourly = type.allowHourly ? 'true' : 'false';
+    fragment.appendChild(option);
+  }
+
+  replaceChildren(select, fragment);
+}
+
+/** 休暇種類に応じて選べる取得単位を切り替える */
+function handleLeaveTypeChange() {
+  var select = document.getElementById('leave-type');
+  var selected = select.options[select.selectedIndex];
+  var allowHalfDay = selected && selected.dataset.allowHalfDay === 'true';
+  var allowHourly = selected && selected.dataset.allowHourly === 'true';
+  var unitSelect = document.getElementById('leave-unit');
+
+  for (var i = 0; i < unitSelect.options.length; i++) {
+    var option = unitSelect.options[i];
+    if (option.value === '午前' || option.value === '午後') {
+      option.disabled = !allowHalfDay;
+    } else if (option.value === '時間') {
+      option.disabled = !allowHourly;
+    }
+  }
+  if (unitSelect.options[unitSelect.selectedIndex].disabled) {
+    unitSelect.value = '全日';
+  }
+  handleLeaveUnitChange();
+}
+
 function renderLeaveRequests(requests) {
   var tbody = document.getElementById('leave-requests-body');
   var fragment = document.createDocumentFragment();
-  
-  if (!requests || requests.length === 0) {
-    var tr = document.createElement('tr');
-    tr.innerHTML = '<td colspan="6" class="text-center">申請履歴がありません</td>';
-    fragment.appendChild(tr);
+
+  if (requests.length === 0) {
+    fragment.appendChild(createEmptyRow(6, '申請履歴がありません'));
   } else {
     for (var i = 0; i < requests.length; i++) {
       var req = requests[i];
-      var tr = document.createElement('tr');
-      
-      var statusBadge = '';
-      switch (req.status) {
-        case '承認':
-          statusBadge = '<span class="badge badge-success">承認</span>';
-          break;
-        case '却下':
-          statusBadge = '<span class="badge badge-danger">却下</span>';
-          break;
-        case '申請中':
-          statusBadge = '<span class="badge badge-info">申請中</span>';
-          break;
-        default:
-          statusBadge = '<span class="badge badge-secondary">' + (req.status || '-') + '</span>';
-      }
-      
-      var requestedDate = req.requestedAt ? req.requestedAt.split(' ')[0] : '-';
-      var period = req.startDate;
-      if (req.startDate !== req.endDate) {
-        period += ' ～ ' + req.endDate;
-      }
-      
-      tr.innerHTML = 
-        '<td>' + requestedDate + '</td>' +
-        '<td>' + (req.leaveTypeName || '-') + '</td>' +
-        '<td>' + period + '</td>' +
-        '<td>' + (req.daysTaken || 0) + '日</td>' +
-        '<td>' + (req.reason || '-') + '</td>' +
-        '<td>' + statusBadge + '</td>';
-      
+      var tr = createRow([
+        req.requestedAt ? req.requestedAt.split(' ')[0] : '-',
+        req.leaveTypeName || '-',
+        formatPeriod(req),
+        (req.daysTaken || 0) + '日',
+        req.reason || '-',
+        ''
+      ]);
+      tr.children[5].appendChild(createStatusBadge(req.status));
       fragment.appendChild(tr);
     }
   }
-  
-  tbody.innerHTML = '';
-  tbody.appendChild(fragment);
+
+  replaceChildren(tbody, fragment);
+}
+
+function createStatusBadge(status) {
+  var classes = { '承認': 'badge-success', '却下': 'badge-danger', '申請中': 'badge-info' };
+  var span = document.createElement('span');
+  span.className = 'badge ' + (classes[status] || 'badge-secondary');
+  span.textContent = status || '-';
+  return span;
+}
+
+function formatPeriod(req) {
+  var period = req.startDate || '';
+  if (req.endDate && req.startDate !== req.endDate) {
+    period += ' ～ ' + req.endDate;
+  }
+  if (req.unit && req.unit !== '全日') {
+    period += '（' + req.unit + (req.unit === '時間' && req.hours ? ' ' + req.hours + '時間' : '') + '）';
+  }
+  return period;
 }
 
 function showLeaveForm() {
   document.getElementById('leave-form-card').classList.remove('hidden');
   document.getElementById('leave-form').reset();
   document.getElementById('hours-group').classList.add('hidden');
-  
-  // Set default dates
+
   var today = new Date();
-  var year = today.getFullYear();
-  var month = String(today.getMonth() + 1).padStart(2, '0');
-  var day = String(today.getDate()).padStart(2, '0');
-  var todayStr = year + '-' + month + '-' + day;
-  
+  var todayStr = today.getFullYear() + '-' +
+    String(today.getMonth() + 1).padStart(2, '0') + '-' +
+    String(today.getDate()).padStart(2, '0');
+
   document.getElementById('leave-start').value = todayStr;
   document.getElementById('leave-end').value = todayStr;
+  handleLeaveTypeChange();
 }
 
 function hideLeaveForm() {
@@ -1045,273 +824,284 @@ function hideLeaveForm() {
 
 function handleLeaveUnitChange() {
   var unit = document.getElementById('leave-unit').value;
-  var hoursGroup = document.getElementById('hours-group');
-  
-  if (unit === '時間') {
-    hoursGroup.classList.remove('hidden');
-  } else {
-    hoursGroup.classList.add('hidden');
-  }
-  
-  if (unit === '午前' || unit === '午後' || unit === '時間') {
-    document.getElementById('leave-end').value = document.getElementById('leave-start').value;
+  var isFullDay = unit === '全日';
+  document.getElementById('hours-group').classList.toggle('hidden', unit !== '時間');
+  var endInput = document.getElementById('leave-end');
+  endInput.disabled = !isFullDay;
+  if (!isFullDay) {
+    endInput.value = document.getElementById('leave-start').value;
   }
 }
 
 function handleLeaveSubmit(e) {
   e.preventDefault();
-  
-  var leaveTypeId = document.getElementById('leave-type').value;
-  var startDate = document.getElementById('leave-start').value;
-  var endDate = document.getElementById('leave-end').value;
-  var unit = document.getElementById('leave-unit').value;
-  var hoursValue = document.getElementById('leave-hours').value;
-  var reason = document.getElementById('leave-reason').value;
-  
-  if (!leaveTypeId || !startDate || !endDate || !reason) {
+
+  var request = {
+    leaveTypeId: document.getElementById('leave-type').value,
+    startDate: document.getElementById('leave-start').value,
+    endDate: document.getElementById('leave-end').value,
+    unit: document.getElementById('leave-unit').value,
+    hours: document.getElementById('leave-hours').value ? parseInt(document.getElementById('leave-hours').value, 10) : null,
+    reason: document.getElementById('leave-reason').value
+  };
+
+  if (!request.leaveTypeId || !request.startDate || !request.endDate || !request.reason.trim()) {
     showToast('必須項目を入力してください', 'warning');
     return;
   }
-  
-  var hours = hoursValue ? parseInt(hoursValue, 10) : null;
-  
-  submitLeaveRequest(leaveTypeId, startDate, endDate, unit, hours, reason);
+  if (request.unit === '時間' && !request.hours) {
+    showToast('時間数を入力してください', 'warning');
+    return;
+  }
+
+  callApi('apiCreateLeaveRequest', [request], function() {
+    showToast('休暇申請が完了しました', 'success');
+    hideLeaveForm();
+    invalidateCache();
+    loadLeaveRequests();
+  });
 }
 
 // ========================================
 // Leave Balance
 // ========================================
+function loadLeaveBalanceData() {
+  if (!currentEmployee) return;
+
+  callApi('apiGetLeaveBalances', [], function(result) {
+    renderLeaveBalance(result.balances || []);
+    renderLeaveObligation(result.obligation);
+  });
+}
+
 function renderLeaveBalance(balances) {
   var tbody = document.getElementById('leave-balance-body');
   var fragment = document.createDocumentFragment();
-  
-  if (!balances || balances.length === 0) {
-    var tr = document.createElement('tr');
-    tr.innerHTML = '<td colspan="6" class="text-center">データがありません</td>';
-    fragment.appendChild(tr);
+
+  if (balances.length === 0) {
+    fragment.appendChild(createEmptyRow(6, 'データがありません'));
   } else {
     for (var i = 0; i < balances.length; i++) {
       var balance = balances[i];
       var total = (balance.carriedOver || 0) + (balance.granted || 0);
-      var percentage = total > 0 ? Math.round((balance.remaining / total) * 100) : 0;
-      
-      var progressClass = '';
-      if (percentage < 30) {
-        progressClass = 'danger';
-      } else if (percentage < 60) {
-        progressClass = 'warning';
-      }
-      
-      var tr = document.createElement('tr');
-      tr.innerHTML = 
-        '<td>' + (balance.leaveTypeName || '-') + '</td>' +
-        '<td>' + (balance.carriedOver || 0) + '日</td>' +
-        '<td>' + (balance.granted || 0) + '日</td>' +
-        '<td>' + (balance.used || 0) + '日</td>' +
-        '<td><strong>' + (balance.remaining || 0) + '日</strong></td>' +
-        '<td>' +
-          '<div class="balance-bar" style="width: 100px; height: 8px;">' +
-            '<div class="balance-fill ' + progressClass + '" style="width: ' + percentage + '%"></div>' +
-          '</div>' +
-        '</td>';
+      var percentage = total > 0 ? Math.max(0, Math.min(100, Math.round((balance.remaining / total) * 100))) : 0;
+      var progressClass = percentage < 30 ? 'danger' : (percentage < 60 ? 'warning' : '');
+
+      var tr = createRow([
+        balance.leaveTypeName || '-',
+        (balance.carriedOver || 0) + '日',
+        (balance.granted || 0) + '日',
+        (balance.used || 0) + '日',
+        '',
+        ''
+      ]);
+      var strong = document.createElement('strong');
+      strong.textContent = (balance.remaining || 0) + '日';
+      tr.children[4].appendChild(strong);
+
+      var bar = document.createElement('div');
+      bar.className = 'balance-bar';
+      bar.style.width = '100px';
+      bar.style.height = '8px';
+      var fill = document.createElement('div');
+      fill.className = 'balance-fill' + (progressClass ? ' ' + progressClass : '');
+      fill.style.width = percentage + '%';
+      bar.appendChild(fill);
+      tr.children[5].appendChild(bar);
+
       fragment.appendChild(tr);
     }
   }
-  
-  tbody.innerHTML = '';
-  tbody.appendChild(fragment);
+
+  replaceChildren(tbody, fragment);
+}
+
+function renderLeaveObligation(ob) {
+  var card = document.getElementById('leave-obligation-card');
+  var detail = document.getElementById('leave-obligation-detail');
+  if (!ob || !ob.applicable) {
+    card.classList.add('hidden');
+    return;
+  }
+  card.classList.remove('hidden');
+  detail.textContent = '年5日の取得義務: ' + ob.grantDate + ' 〜 ' + ob.deadline + ' の間に ' +
+    ob.takenDays + ' / ' + ob.requiredDays + '日 取得済み' +
+    (ob.shortfallDays > 0 ? '（あと ' + ob.shortfallDays + '日）' : '（達成）');
+  detail.className = ob.shortfallDays > 0 ? 'text-warning' : 'text-success';
 }
 
 // ========================================
 // Overtime / 36 Agreement
 // ========================================
+function loadOvertimeData() {
+  if (!currentEmployee) return;
+
+  callApi('apiGetOvertimeSummary', [], function(summary) {
+    if (summary) {
+      renderOvertimeSummary(summary);
+    }
+  });
+}
+
 function renderOvertimeSummary(summary) {
-  if (!summary) return;
-  
-  // Status badge
   var badge = document.getElementById('agreement-badge');
-  var status = summary.status || '--';
+  var status = summary.isExempt ? '対象外' : (summary.status || '--');
   badge.textContent = status;
   badge.className = 'badge badge-lg';
-  
-  switch (status) {
-    case '正常':
-      badge.classList.add('badge-success');
-      break;
-    case '警告':
-      badge.classList.add('badge-warning');
-      break;
-    case '超過':
-      badge.classList.add('badge-danger');
-      break;
+  if (status === '正常') {
+    badge.classList.add('badge-success');
+  } else if (status === '警告') {
+    badge.classList.add('badge-warning');
+  } else if (status === '超過') {
+    badge.classList.add('badge-danger');
+  } else {
+    badge.classList.add('badge-secondary');
   }
-  
-  // Warnings
+
   var warningsEl = document.getElementById('agreement-warnings');
   var warningFragment = document.createDocumentFragment();
-  
-  if (summary.warnings && summary.warnings.length > 0) {
-    for (var i = 0; i < summary.warnings.length; i++) {
-      var div = document.createElement('div');
-      div.className = 'warning-item';
-      div.innerHTML = '<i class="fas fa-exclamation-triangle"></i><span>' + summary.warnings[i] + '</span>';
-      warningFragment.appendChild(div);
-    }
+  var warnings = summary.warnings || [];
+  for (var i = 0; i < warnings.length; i++) {
+    var div = document.createElement('div');
+    div.className = 'warning-item';
+    var icon = document.createElement('i');
+    icon.className = 'fas fa-exclamation-triangle';
+    var span = document.createElement('span');
+    span.textContent = warnings[i];
+    div.appendChild(icon);
+    div.appendChild(span);
+    warningFragment.appendChild(div);
   }
-  
-  warningsEl.innerHTML = '';
-  warningsEl.appendChild(warningFragment);
-  
-  // Monthly progress
-  var monthlyLimit = summary.monthly && summary.monthly.limit ? summary.monthly.limit : 45;
-  var monthlyOvertime = summary.monthly && summary.monthly.overtime ? summary.monthly.overtime : '0:00';
-  var monthlyPercentage = summary.monthly && summary.monthly.percentage ? summary.monthly.percentage : 0;
-  
-  document.getElementById('monthly-overtime-detail').textContent = monthlyOvertime + ' / ' + monthlyLimit + ':00';
-  
-  var monthlyBar = document.getElementById('monthly-overtime-bar');
-  monthlyBar.style.width = Math.min(monthlyPercentage, 100) + '%';
-  monthlyBar.className = 'progress-fill';
-  if (monthlyPercentage >= 100) {
-    monthlyBar.classList.add('danger');
-  } else if (monthlyPercentage >= 80) {
-    monthlyBar.classList.add('warning');
+  replaceChildren(warningsEl, warningFragment);
+
+  var monthly = summary.monthly || {};
+  var yearly = summary.yearly || {};
+
+  renderProgress('monthly-overtime-detail', 'monthly-overtime-bar', monthly.overtime, monthly.limit, monthly.percentage);
+  renderProgress('yearly-overtime-detail', 'yearly-overtime-bar', yearly.overtime, yearly.limit, yearly.percentage);
+
+  document.getElementById('info-monthly-limit').textContent = monthly.limit ? monthly.limit + '時間' : '-';
+  document.getElementById('info-yearly-limit').textContent = yearly.limit ? yearly.limit + '時間' : '-';
+  document.getElementById('info-special-months').textContent =
+    (yearly.specialMonthCount || 0) + ' / ' + (yearly.specialMonthLimit || 6) + '回';
+  document.getElementById('info-night-hours').textContent = monthly.nightWork || '0:00';
+  document.getElementById('info-monthly-total').textContent = monthly.total || '0:00';
+  document.getElementById('info-max-average').textContent = summary.maxAverage || '0:00';
+  document.getElementById('info-scheduled-overtime').textContent = monthly.scheduledOvertime || '0:00';
+}
+
+function renderProgress(detailId, barId, value, limit, percentage) {
+  var pct = percentage || 0;
+  document.getElementById(detailId).textContent = (value || '0:00') + ' / ' + (limit ? limit + ':00' : '-');
+  var bar = document.getElementById(barId);
+  bar.style.width = Math.min(pct, 100) + '%';
+  bar.className = 'progress-fill';
+  if (pct >= 100) {
+    bar.classList.add('danger');
+  } else if (pct >= 80) {
+    bar.classList.add('warning');
   }
-  
-  // Yearly progress
-  var yearlyLimit = summary.yearly && summary.yearly.limit ? summary.yearly.limit : 360;
-  var yearlyOvertime = summary.yearly && summary.yearly.overtime ? summary.yearly.overtime : '0:00';
-  var yearlyPercentage = summary.yearly && summary.yearly.percentage ? summary.yearly.percentage : 0;
-  
-  document.getElementById('yearly-overtime-detail').textContent = yearlyOvertime + ' / ' + yearlyLimit + ':00';
-  
-  var yearlyBar = document.getElementById('yearly-overtime-bar');
-  yearlyBar.style.width = Math.min(yearlyPercentage, 100) + '%';
-  yearlyBar.className = 'progress-fill';
-  if (yearlyPercentage >= 100) {
-    yearlyBar.classList.add('danger');
-  } else if (yearlyPercentage >= 80) {
-    yearlyBar.classList.add('warning');
-  }
-  
-  // Info grid
-  document.getElementById('info-monthly-limit').textContent = monthlyLimit + '時間';
-  document.getElementById('info-yearly-limit').textContent = yearlyLimit + '時間';
-  
-  var specialMonthCount = summary.yearly && summary.yearly.specialMonthCount ? summary.yearly.specialMonthCount : 0;
-  document.getElementById('info-special-months').textContent = specialMonthCount + ' / 6回';
-  
-  var nightWork = summary.monthly && summary.monthly.nightWork ? summary.monthly.nightWork : '0:00';
-  document.getElementById('info-night-hours').textContent = nightWork;
 }
 
 // ========================================
 // Approval (Manager/Admin)
 // ========================================
-var currentApprovalRequest = null;
+function loadPendingRequests() {
+  if (!currentEmployee) return;
+
+  callApi('apiGetPendingRequests', [], function(requests) {
+    pendingRequestsCache = requests || [];
+    renderPendingRequests(pendingRequestsCache);
+    var badge = document.getElementById('pending-badge');
+    badge.textContent = pendingRequestsCache.length;
+    badge.classList.toggle('hidden', pendingRequestsCache.length === 0);
+  });
+}
 
 function renderPendingRequests(requests) {
   var tbody = document.getElementById('pending-requests-body');
   var noMessage = document.getElementById('no-pending-message');
-  var fragment = document.createDocumentFragment();
-  
-  if (!requests || requests.length === 0) {
+  var tableContainer = tbody.parentElement.parentElement;
+
+  if (requests.length === 0) {
     noMessage.classList.remove('hidden');
-    tbody.parentElement.parentElement.classList.add('hidden');
+    tableContainer.classList.add('hidden');
     return;
   }
-  
+
   noMessage.classList.add('hidden');
-  tbody.parentElement.parentElement.classList.remove('hidden');
-  
+  tableContainer.classList.remove('hidden');
+
+  var fragment = document.createDocumentFragment();
   for (var i = 0; i < requests.length; i++) {
     var req = requests[i];
-    var tr = document.createElement('tr');
-    
-    var period = req.startDate || '';
-    if (req.startDate !== req.endDate && req.endDate) {
-      period += ' ～ ' + req.endDate;
-    }
-    
-    var requestedDate = req.requestedAt ? req.requestedAt.split(' ')[0] : '-';
-    
-    tr.innerHTML = 
-      '<td>' + (req.employeeName || '-') + '</td>' +
-      '<td>' + (req.department || '-') + '</td>' +
-      '<td>' + (req.leaveTypeName || '-') + '</td>' +
-      '<td>' + period + '</td>' +
-      '<td>' + (req.daysTaken || 0) + '日</td>' +
-      '<td>' + (req.reason || '-') + '</td>' +
-      '<td>' + requestedDate + '</td>' +
-      '<td>' +
-        '<button class="btn btn-sm btn-primary" onclick="openApprovalModal(\'' + req.requestId + '\')">' +
-          '<i class="fas fa-check"></i> 確認' +
-        '</button>' +
-      '</td>';
-    
+    var tr = createRow([
+      req.employeeName || '-',
+      req.department || '-',
+      req.leaveTypeName || '-',
+      formatPeriod(req),
+      (req.daysTaken || 0) + '日',
+      req.reason || '-',
+      req.requestedAt ? req.requestedAt.split(' ')[0] : '-',
+      ''
+    ]);
+
+    var button = document.createElement('button');
+    button.className = 'btn btn-sm btn-primary';
+    button.setAttribute('data-request-id', req.requestId);
+    button.innerHTML = '<i class="fas fa-check"></i> ';
+    button.appendChild(document.createTextNode('確認'));
+    tr.children[7].appendChild(button);
+
     fragment.appendChild(tr);
   }
-  
-  tbody.innerHTML = '';
-  tbody.appendChild(fragment);
+
+  replaceChildren(tbody, fragment);
 }
 
 function openApprovalModal(requestId) {
-  if (!pendingRequestsCache || !Array.isArray(pendingRequestsCache)) {
-    showToast('申請情報を再読み込みしてください', 'warning');
-    loadPendingRequests();
-    return;
-  }
-  
   currentApprovalRequest = null;
-  for (var i = 0; i < pendingRequestsCache.length; i++) {
-    if (pendingRequestsCache[i].requestId === requestId) {
-      currentApprovalRequest = pendingRequestsCache[i];
+  var list = pendingRequestsCache || [];
+  for (var i = 0; i < list.length; i++) {
+    if (list[i].requestId === requestId) {
+      currentApprovalRequest = list[i];
       break;
     }
   }
-  
+
   if (!currentApprovalRequest) {
     showToast('申請情報が見つかりません', 'error');
     loadPendingRequests();
     return;
   }
-  
-  var details = document.getElementById('approval-details');
-  
-  var period = currentApprovalRequest.startDate || '';
-  if (currentApprovalRequest.startDate !== currentApprovalRequest.endDate && currentApprovalRequest.endDate) {
-    period += ' ～ ' + currentApprovalRequest.endDate;
+
+  var req = currentApprovalRequest;
+  var items = [
+    ['申請者', req.employeeName || '-'],
+    ['部署', req.department || '-'],
+    ['休暇種類', req.leaveTypeName || '-'],
+    ['期間', formatPeriod(req)],
+    ['日数', (req.daysTaken || 0) + '日'],
+    ['理由', req.reason || '-']
+  ];
+
+  var grid = document.createElement('div');
+  grid.className = 'info-grid';
+  for (var j = 0; j < items.length; j++) {
+    var item = document.createElement('div');
+    item.className = 'info-item';
+    var label = document.createElement('span');
+    label.className = 'info-label';
+    label.textContent = items[j][0];
+    var value = document.createElement('span');
+    value.className = 'info-value';
+    value.textContent = items[j][1];
+    item.appendChild(label);
+    item.appendChild(value);
+    grid.appendChild(item);
   }
-  
-  details.innerHTML = 
-    '<div class="info-grid">' +
-      '<div class="info-item">' +
-        '<span class="info-label">申請者</span>' +
-        '<span class="info-value">' + (currentApprovalRequest.employeeName || '-') + '</span>' +
-      '</div>' +
-      '<div class="info-item">' +
-        '<span class="info-label">部署</span>' +
-        '<span class="info-value">' + (currentApprovalRequest.department || '-') + '</span>' +
-      '</div>' +
-      '<div class="info-item">' +
-        '<span class="info-label">休暇種類</span>' +
-        '<span class="info-value">' + (currentApprovalRequest.leaveTypeName || '-') + '</span>' +
-      '</div>' +
-      '<div class="info-item">' +
-        '<span class="info-label">期間</span>' +
-        '<span class="info-value">' + period + '</span>' +
-      '</div>' +
-      '<div class="info-item">' +
-        '<span class="info-label">日数</span>' +
-        '<span class="info-value">' + (currentApprovalRequest.daysTaken || 0) + '日</span>' +
-      '</div>' +
-      '<div class="info-item">' +
-        '<span class="info-label">理由</span>' +
-        '<span class="info-value">' + (currentApprovalRequest.reason || '-') + '</span>' +
-      '</div>' +
-    '</div>';
-  
+
+  replaceChildren(document.getElementById('approval-details'), grid);
   document.getElementById('approval-comment').value = '';
   document.getElementById('approval-modal').classList.add('active');
 }
@@ -1321,121 +1111,153 @@ function closeModal() {
   currentApprovalRequest = null;
 }
 
+function closeModalById(id) {
+  if (id === 'approval-modal') {
+    closeModal();
+    return;
+  }
+  if (id === 'password-modal' && passwordChangeRequired) {
+    showToast('一時パスワードのままです。後で必ず変更してください', 'warning');
+    passwordChangeRequired = false;
+  }
+  var modal = document.getElementById(id);
+  if (modal) {
+    modal.classList.remove('active');
+  }
+  if (id === 'reset-result-modal') {
+    document.getElementById('reset-result-password').textContent = '';
+  }
+}
+
 function handleApproval(isApprove) {
   if (!currentApprovalRequest) {
     showToast('申請情報がありません', 'error');
     return;
   }
-  
+
   var comment = document.getElementById('approval-comment').value || '';
-  
-  if (isApprove) {
-    approveRequest(currentApprovalRequest.requestId, comment);
-  } else {
-    rejectRequest(currentApprovalRequest.requestId, comment);
-  }
+  var apiName = isApprove ? 'apiApproveLeaveRequest' : 'apiRejectLeaveRequest';
+  var label = isApprove ? '承認' : '却下';
+
+  callApi(apiName, [currentApprovalRequest.requestId, comment], function() {
+    showToast(label + 'しました', 'success');
+    closeModal();
+    invalidateCache();
+    loadPendingRequests();
+  });
 }
 
 // ========================================
 // Admin
 // ========================================
+function loadAdminData() {
+  if (!currentEmployee) return;
+
+  callApi('apiGetEmployees', [], function(employees) {
+    renderEmployeesTable(employees || []);
+  });
+  callApi('apiGet36Alerts', [], function(alerts) {
+    renderAlertsTable(alerts || []);
+  });
+}
+
 function renderEmployeesTable(employees) {
   var tbody = document.getElementById('employees-body');
   var fragment = document.createDocumentFragment();
-  
-  if (!employees || employees.length === 0) {
-    var tr = document.createElement('tr');
-    tr.innerHTML = '<td colspan="7" class="text-center">データがありません</td>';
-    fragment.appendChild(tr);
+
+  if (employees.length === 0) {
+    fragment.appendChild(createEmptyRow(8, 'データがありません'));
   } else {
     for (var i = 0; i < employees.length; i++) {
       var emp = employees[i];
-      var tr = document.createElement('tr');
-      
-      var roleBadgeClass = 'badge-info';
-      if (emp.role === 'admin') {
-        roleBadgeClass = 'badge-danger';
-      } else if (emp.role === 'manager') {
-        roleBadgeClass = 'badge-warning';
-      }
-      
-      var statusBadgeClass = emp.status === '在籍' ? 'badge-success' : 'badge-secondary';
-      
-      tr.innerHTML = 
-        '<td>' + (emp.id || '-') + '</td>' +
-        '<td>' + (emp.name || '-') + '</td>' +
-        '<td>' + (emp.department || '-') + '</td>' +
-        '<td>' + (emp.position || '-') + '</td>' +
-        '<td>' + (emp.workPatternId || '-') + '</td>' +
-        '<td><span class="badge ' + roleBadgeClass + '">' + (emp.role || '-') + '</span></td>' +
-        '<td><span class="badge ' + statusBadgeClass + '">' + (emp.status || '-') + '</span></td>';
-      
+      var tr = createRow([
+        emp.id || '-',
+        emp.name || '-',
+        emp.department || '-',
+        emp.position || '-',
+        emp.workPatternId || '-',
+        '',
+        '',
+        ''
+      ]);
+
+      var roleClass = emp.role === 'admin' ? 'badge-danger' : (emp.role === 'manager' ? 'badge-warning' : 'badge-info');
+      tr.children[5].appendChild(createBadge(emp.role || '-', roleClass));
+      tr.children[6].appendChild(createBadge(emp.status || '-', emp.status === '在籍' ? 'badge-success' : 'badge-secondary'));
+
+      var button = document.createElement('button');
+      button.className = 'btn btn-sm btn-outline';
+      button.setAttribute('data-reset-id', emp.id);
+      button.setAttribute('data-reset-name', emp.name);
+      button.textContent = emp.hasPassword ? '再発行' : '発行';
+      tr.children[7].appendChild(button);
+
       fragment.appendChild(tr);
     }
   }
-  
-  tbody.innerHTML = '';
-  tbody.appendChild(fragment);
+
+  replaceChildren(tbody, fragment);
+}
+
+function renderAlertsTable(alerts) {
+  var tbody = document.getElementById('alerts-body');
+  var fragment = document.createDocumentFragment();
+
+  if (alerts.length === 0) {
+    fragment.appendChild(createEmptyRow(6, 'アラートはありません'));
+  } else {
+    for (var i = 0; i < alerts.length; i++) {
+      var item = alerts[i];
+      var tr = createRow([
+        item.employeeName || '-',
+        item.department || '-',
+        item.monthlyOvertime || '0:00',
+        item.yearlyOvertime || '0:00',
+        '',
+        (item.warnings || []).join(' / ')
+      ]);
+      tr.children[4].appendChild(createBadge(item.status, item.status === '超過' ? 'badge-danger' : 'badge-warning'));
+      fragment.appendChild(tr);
+    }
+  }
+
+  replaceChildren(tbody, fragment);
 }
 
 // ========================================
 // Documents (規程・マニュアル)
 // ========================================
-var documentCache = {};
-
 function openDocument(docId) {
-  // キャッシュにあればそれを使う
   if (documentCache[docId]) {
     displayDocument(documentCache[docId]);
     return;
   }
-  
-  showLoading();
+
   document.getElementById('document-loading').classList.remove('hidden');
-  
-  google.script.run
-    .withSuccessHandler(function(doc) {
-      if (!doc) {
-        hideLoading();
-        document.getElementById('document-loading').classList.add('hidden');
-        showToast('ドキュメントが見つかりません', 'error');
-        return;
-      }
-      
-      documentCache[docId] = doc;
-      displayDocument(doc);
-    })
-    .withFailureHandler(function(error) {
-      hideLoading();
-      document.getElementById('document-loading').classList.add('hidden');
-      console.error('Error loading document:', error);
-      showToast('ドキュメントの読み込みに失敗しました', 'error');
-    })
-    .getDocumentById(docId);
+
+  callApi('apiGetDocument', [docId], function(doc) {
+    documentCache[docId] = doc;
+    displayDocument(doc);
+  }, function() {
+    document.getElementById('document-loading').classList.add('hidden');
+  });
 }
 
 function displayDocument(doc) {
+  var docUrl = String(doc.url || '');
+  if (!/^https:\/\/docs\.google\.com\//.test(docUrl)) {
+    showToast('ドキュメントのURLが不正です', 'error');
+    document.getElementById('document-loading').classList.add('hidden');
+    return;
+  }
+
   document.getElementById('document-title').textContent = doc.title;
-  
-  // Googleドキュメントをiframeで表示
-  var iframe = document.getElementById('document-iframe');
-  var docUrl = doc.url || '';
-  
-  // /edit を /preview に変換して埋め込み表示
-  var embedUrl = docUrl.replace('\/edit', '\/preview');
-  iframe.src = embedUrl;
-  
-  // 新しいタブで開くボタンの設定
-  var openBtn = document.getElementById('open-doc-new-tab');
-  openBtn.onclick = function() {
-    window.open(docUrl, '_blank');
+  document.getElementById('document-iframe').src = docUrl.replace('/edit', '/preview');
+  document.getElementById('open-doc-new-tab').onclick = function() {
+    window.open(docUrl, '_blank', 'noopener');
   };
-  
-  // ローディング非表示
+
   document.getElementById('document-loading').classList.add('hidden');
-  hideLoading();
-  
-  // モーダル表示
   document.getElementById('document-modal').classList.add('active');
 }
 
@@ -1447,12 +1269,50 @@ function closeDocumentModal() {
 function printDocument() {
   var iframe = document.getElementById('document-iframe');
   if (iframe && iframe.src && iframe.src !== 'about:blank') {
-    // iframe内の印刷を試みる
     try {
       iframe.contentWindow.print();
-    } catch(e) {
-      window.open(iframe.src, '_blank');
+    } catch (e) {
+      window.open(iframe.src, '_blank', 'noopener');
     }
+  }
+}
+
+// ========================================
+// DOM Helpers（ユーザー入力は必ず textContent で表示し、innerHTML に埋め込まない）
+// ========================================
+function createRow(cells) {
+  var tr = document.createElement('tr');
+  for (var i = 0; i < cells.length; i++) {
+    var td = document.createElement('td');
+    td.textContent = cells[i] === null || cells[i] === undefined ? '' : String(cells[i]);
+    tr.appendChild(td);
+  }
+  return tr;
+}
+
+function createEmptyRow(colspan, message) {
+  var tr = document.createElement('tr');
+  var td = document.createElement('td');
+  td.colSpan = colspan;
+  td.className = 'text-center';
+  td.textContent = message;
+  tr.appendChild(td);
+  return tr;
+}
+
+function createBadge(text, className) {
+  var span = document.createElement('span');
+  span.className = 'badge ' + className;
+  span.textContent = text;
+  return span;
+}
+
+function replaceChildren(element, child) {
+  while (element.firstChild) {
+    element.removeChild(element.firstChild);
+  }
+  if (child) {
+    element.appendChild(child);
   }
 }
 
@@ -1469,35 +1329,25 @@ function setTodayDate() {
 }
 
 function timeToMinutes(timeStr) {
-  if (!timeStr || timeStr === '-' || timeStr === '') {
+  if (!timeStr || timeStr === '-') {
     return 0;
   }
-  
-  var str = String(timeStr);
-  var parts = str.split(':');
-  
+  var parts = String(timeStr).split(':');
   if (parts.length < 2) {
     return 0;
   }
-  
-  var hours = parseInt(parts[0], 10) || 0;
-  var minutes = parseInt(parts[1], 10) || 0;
-  
-  return hours * 60 + minutes;
+  return (parseInt(parts[0], 10) || 0) * 60 + (parseInt(parts[1], 10) || 0);
 }
 
 function minutesToTime(minutes) {
   if (!minutes || minutes < 0) {
     minutes = 0;
   }
-  
-  var hours = Math.floor(minutes / 60);
-  var mins = minutes % 60;
-  
-  return hours + ':' + String(mins).padStart(2, '0');
+  return Math.floor(minutes / 60) + ':' + String(minutes % 60).padStart(2, '0');
 }
 
 function showLoading() {
+  loadingCount++;
   var loading = document.getElementById('loading');
   if (loading) {
     loading.classList.remove('hidden');
@@ -1505,6 +1355,8 @@ function showLoading() {
 }
 
 function hideLoading() {
+  loadingCount = Math.max(0, loadingCount - 1);
+  if (loadingCount > 0) return;
   var loading = document.getElementById('loading');
   if (loading) {
     loading.classList.add('hidden');
@@ -1512,30 +1364,24 @@ function hideLoading() {
 }
 
 function showToast(message, type) {
-  if (!type) {
-    type = 'info';
-  }
-  
   var container = document.getElementById('toast-container');
   if (!container) {
     return;
   }
-  
+
+  var icons = { success: 'check-circle', error: 'times-circle', warning: 'exclamation-triangle', info: 'info-circle' };
+  var kind = icons[type] ? type : 'info';
+
   var toast = document.createElement('div');
-  toast.className = 'toast ' + type;
-  
-  var icon = 'info-circle';
-  if (type === 'success') {
-    icon = 'check-circle';
-  } else if (type === 'error') {
-    icon = 'times-circle';
-  } else if (type === 'warning') {
-    icon = 'exclamation-triangle';
-  }
-  
-  toast.innerHTML = '<i class="fas fa-' + icon + '"></i><span>' + message + '</span>';
+  toast.className = 'toast ' + kind;
+  var icon = document.createElement('i');
+  icon.className = 'fas fa-' + icons[kind];
+  var text = document.createElement('span');
+  text.textContent = message;
+  toast.appendChild(icon);
+  toast.appendChild(text);
   container.appendChild(toast);
-  
+
   setTimeout(function() {
     if (toast.parentNode) {
       toast.parentNode.removeChild(toast);

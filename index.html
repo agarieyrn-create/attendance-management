@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>勤怠管理システム</title>
   <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.4.0/css/all.min.css">
-  <?!= include('css'); ?>
+  <?!= include_('css'); ?>
 </head>
 <body>
   <!-- ログイン画面 -->
@@ -16,15 +16,21 @@
         <h1>勤怠管理システム</h1>
       </div>
       <div class="login-form">
-        <div class="form-group">
-          <label for="employee-select">社員を選択</label>
-          <select id="employee-select" class="form-control">
-            <option value="">選択してください</option>
-          </select>
-        </div>
-        <button id="login-btn" class="btn btn-primary btn-block">
-          <i class="fas fa-sign-in-alt"></i> ログイン
-        </button>
+        <form id="login-form" autocomplete="on">
+          <div class="form-group">
+            <label for="login-employee-id">社員ID</label>
+            <input type="text" id="login-employee-id" class="form-control" autocomplete="username" required>
+          </div>
+          <div class="form-group">
+            <label for="login-password">パスワード</label>
+            <input type="password" id="login-password" class="form-control" autocomplete="current-password" required>
+          </div>
+          <button id="login-btn" type="submit" class="btn btn-primary btn-block">
+            <i class="fas fa-sign-in-alt"></i> ログイン
+          </button>
+        </form>
+        <p id="login-message" class="login-message"></p>
+        <p class="login-hint">会社の Google アカウントでアクセスした場合は自動的にログインします。<br>パスワードが分からない場合は管理者に再発行を依頼してください。</p>
       </div>
     </div>
   </div>
@@ -41,7 +47,10 @@
       </div>
       <div class="header-right">
         <span id="current-user" class="current-user"></span>
-        <button id="logout-btn" class="btn btn-sm btn-outline">
+        <button id="change-password-btn" class="btn btn-sm btn-outline" title="パスワード変更">
+          <i class="fas fa-key"></i>
+        </button>
+        <button id="logout-btn" class="btn btn-sm btn-outline" title="ログアウト">
           <i class="fas fa-sign-out-alt"></i>
         </button>
       </div>
@@ -124,7 +133,7 @@
               <i class="fas fa-clock"></i>
             </div>
             <div class="summary-content">
-              <span class="summary-label">今月の残業</span>
+              <span class="summary-label">今月の時間外（法定）</span>
               <span id="monthly-overtime" class="summary-value">--:--</span>
             </div>
           </div>
@@ -135,6 +144,7 @@
             <div class="summary-content">
               <span class="summary-label">有給残数</span>
               <span id="leave-remaining" class="summary-value">-- 日</span>
+              <span id="leave-obligation" class="summary-sub"></span>
             </div>
           </div>
           <div class="summary-card">
@@ -195,7 +205,7 @@
                     <th>退勤</th>
                     <th>休憩</th>
                     <th>実働</th>
-                    <th>残業</th>
+                    <th>所定外残業</th>
                     <th>備考</th>
                   </tr>
                 </thead>
@@ -222,11 +232,11 @@
                 <span id="stat-actual-hours" class="stat-value">--:--</span>
               </div>
               <div class="stat-item">
-                <span class="stat-label">残業時間</span>
+                <span class="stat-label">所定外残業</span>
                 <span id="stat-overtime" class="stat-value">--:--</span>
               </div>
               <div class="stat-item">
-                <span class="stat-label">深夜残業</span>
+                <span class="stat-label">深夜労働</span>
                 <span id="stat-night-hours" class="stat-value">--:--</span>
               </div>
             </div>
@@ -282,7 +292,7 @@
               </div>
               <div id="hours-group" class="form-group hidden">
                 <label for="leave-hours">時間数</label>
-                <input type="number" id="leave-hours" class="form-control" min="1" max="8">
+                <input type="number" id="leave-hours" class="form-control" min="1" max="7" step="1">
               </div>
               <div class="form-group">
                 <label for="leave-reason">申請理由 <span class="required">*</span></label>
@@ -328,6 +338,11 @@
       <div id="page-leave-balance" class="page">
         <div class="page-header">
           <h2>休暇残数</h2>
+        </div>
+        <div id="leave-obligation-card" class="card hidden">
+          <div class="card-body">
+            <p id="leave-obligation-detail"></p>
+          </div>
         </div>
 
         <div class="card">
@@ -382,7 +397,7 @@
             <div class="card-body">
               <div class="progress-container">
                 <div class="progress-header">
-                  <span>今月の残業</span>
+                  <span>今月の法定時間外</span>
                   <span id="monthly-overtime-detail">--:-- / 45:00</span>
                 </div>
                 <div class="progress-bar">
@@ -430,8 +445,20 @@
                 <span id="info-special-months" class="info-value">0 / 6回</span>
               </div>
               <div class="info-item">
-                <span class="info-label">深夜残業（今月）</span>
+                <span class="info-label">深夜労働（今月）</span>
                 <span id="info-night-hours" class="info-value">--:--</span>
+              </div>
+              <div class="info-item">
+                <span class="info-label">時間外＋休日労働（今月）</span>
+                <span id="info-monthly-total" class="info-value">--:--</span>
+              </div>
+              <div class="info-item">
+                <span class="info-label">2〜6か月平均の最大</span>
+                <span id="info-max-average" class="info-value">--:--</span>
+              </div>
+              <div class="info-item">
+                <span class="info-label">所定外残業（今月）</span>
+                <span id="info-scheduled-overtime" class="info-value">--:--</span>
               </div>
             </div>
           </div>
@@ -577,6 +604,7 @@
                     <th>勤務形態</th>
                     <th>権限</th>
                     <th>ステータス</th>
+                    <th>パスワード</th>
                   </tr>
                 </thead>
                 <tbody id="employees-body">
@@ -671,15 +699,55 @@
   <!-- トースト通知 -->
   <div id="toast-container" class="toast-container"></div>
 
-  <script>
-    // サーバーから渡された初期データ
-    var INITIAL_DATA = {
-      employees: <?!= initialEmployees ?>,
-      workPatterns: <?!= initialWorkPatterns ?>,
-      leaveTypes: <?!= initialLeaveTypes ?>
-    };
-  </script>
+  <!-- パスワード変更モーダル -->
+  <div id="password-modal" class="modal">
+    <div class="modal-content">
+      <div class="modal-header">
+        <h3>パスワード変更</h3>
+        <button class="modal-close" data-close="password-modal">&times;</button>
+      </div>
+      <form id="password-form">
+        <div class="modal-body">
+          <p id="password-modal-message" class="form-hint"></p>
+          <div class="form-group" id="current-password-group">
+            <label for="current-password">現在のパスワード</label>
+            <input type="password" id="current-password" class="form-control" autocomplete="current-password">
+          </div>
+          <div class="form-group">
+            <label for="new-password">新しいパスワード（8文字以上・英字と数字を含む）</label>
+            <input type="password" id="new-password" class="form-control" autocomplete="new-password" required minlength="8">
+          </div>
+          <div class="form-group">
+            <label for="new-password-confirm">新しいパスワード（確認）</label>
+            <input type="password" id="new-password-confirm" class="form-control" autocomplete="new-password" required minlength="8">
+          </div>
+        </div>
+        <div class="modal-footer">
+          <button type="button" class="btn btn-outline" data-close="password-modal">キャンセル</button>
+          <button type="submit" class="btn btn-primary"><i class="fas fa-save"></i> 変更する</button>
+        </div>
+      </form>
+    </div>
+  </div>
 
-  <?!= include('javascript'); ?>
+  <!-- 一時パスワード表示モーダル（管理者） -->
+  <div id="reset-result-modal" class="modal">
+    <div class="modal-content">
+      <div class="modal-header">
+        <h3>一時パスワードを発行しました</h3>
+        <button class="modal-close" data-close="reset-result-modal">&times;</button>
+      </div>
+      <div class="modal-body">
+        <p id="reset-result-target"></p>
+        <p class="temp-password" id="reset-result-password"></p>
+        <p class="form-hint">この画面を閉じると再表示できません。本人に安全な方法で伝え、初回ログイン後に変更してもらってください。</p>
+      </div>
+      <div class="modal-footer">
+        <button type="button" class="btn btn-primary" data-close="reset-result-modal">閉じる</button>
+      </div>
+    </div>
+  </div>
+
+  <?!= include_('javascript'); ?>
 </body>
 </html>

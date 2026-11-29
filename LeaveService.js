@@ -2,450 +2,433 @@
  * 勤怠管理システム - 休暇サービス
  */
 
+const LEAVE_REQUEST_COLUMN_COUNT_ = 14;
+const LEAVE_BALANCE_COLUMN_COUNT_ = 8;
+const LEAVE_MAX_RANGE_DAYS_ = 366;
+
+// ========================================
+// 休暇種類
+// ========================================
+
+function rowToLeaveType_(row) {
+  const cols = COLUMNS.LEAVE_TYPES;
+  return {
+    id: normalizeId_(row[cols.ID]),
+    name: String(row[cols.NAME] || ''),
+    isPaid: String(row[cols.IS_PAID]).trim() === '有給',
+    annualDays: toNumber_(row[cols.ANNUAL_DAYS], 0),
+    canCarryOver: isYes_(row[cols.CAN_CARRY_OVER]),
+    maxCarryOver: row[cols.MAX_CARRY_OVER] === '' ? '' : toNumber_(row[cols.MAX_CARRY_OVER], ''),
+    allowHalfDay: isYes_(row[cols.ALLOW_HALF_DAY]),
+    allowHourly: isYes_(row[cols.ALLOW_HOURLY]),
+    advanceNotice: toNumber_(row[cols.ADVANCE_NOTICE], 0),
+    note: String(row[cols.NOTE] || '')
+  };
+}
+
+function getAllLeaveTypes_() {
+  return memo_('derived:leave-types', function() {
+    return getSheetRecords_(SHEET_NAMES.LEAVE_TYPES).map(function(r) { return rowToLeaveType_(r.row); });
+  });
+}
+
+function getLeaveType_(leaveTypeId) {
+  return getAllLeaveTypes_().filter(function(t) { return sameId_(t.id, leaveTypeId); })[0] || null;
+}
+
+function getPaidLeaveTypeId_() {
+  return normalizeId_(getSetting_('PAID_LEAVE_TYPE_ID'));
+}
+
+function isPaidLeaveType_(leaveTypeId) {
+  return sameId_(leaveTypeId, getPaidLeaveTypeId_());
+}
+
+// ========================================
+// 休暇申請
+// ========================================
+
+function rowToLeaveRequest_(row, rowIndex) {
+  const cols = COLUMNS.LEAVE_REQUESTS;
+  return {
+    rowIndex: rowIndex,
+    row: row,
+    requestId: normalizeId_(row[cols.REQUEST_ID]),
+    employeeId: normalizeId_(row[cols.EMPLOYEE_ID]),
+    leaveTypeId: normalizeId_(row[cols.LEAVE_TYPE_ID]),
+    startDate: toYmd_(row[cols.START_DATE]),
+    endDate: toYmd_(row[cols.END_DATE]),
+    unit: String(row[cols.UNIT] || ''),
+    hours: toNumber_(row[cols.HOURS], 0),
+    requestedAt: formatDateTime_(row[cols.REQUESTED_AT]),
+    reason: String(row[cols.REASON] || ''),
+    status: String(row[cols.STATUS] || ''),
+    approverId: normalizeId_(row[cols.APPROVER_ID]),
+    approvedAt: formatDateTime_(row[cols.APPROVED_AT]),
+    comment: String(row[cols.APPROVER_COMMENT] || ''),
+    daysTaken: toNumber_(row[cols.DAYS_TAKEN], 0)
+  };
+}
+
+function getAllLeaveRequests_() {
+  return memo_('derived:leave-requests', function() {
+    return getSheetRecords_(SHEET_NAMES.LEAVE_REQUESTS).map(function(r) {
+      return rowToLeaveRequest_(r.row, r.rowIndex);
+    });
+  });
+}
+
+function getLeaveRequest_(requestId) {
+  return getAllLeaveRequests_().filter(function(r) { return sameId_(r.requestId, requestId); })[0] || null;
+}
+
+function getEmployeeLeaveRequests_(employeeId, status) {
+  return getAllLeaveRequests_().filter(function(r) {
+    return sameId_(r.employeeId, employeeId) && (!status || r.status === status);
+  });
+}
+
+function toPublicLeaveRequest_(request) {
+  const employee = getEmployeeById_(request.employeeId);
+  const leaveType = getLeaveType_(request.leaveTypeId);
+  return {
+    requestId: request.requestId,
+    employeeId: request.employeeId,
+    employeeName: employee ? employee.name : request.employeeId,
+    department: employee ? employee.department : '',
+    leaveTypeId: request.leaveTypeId,
+    leaveTypeName: leaveType ? leaveType.name : request.leaveTypeId,
+    startDate: request.startDate,
+    endDate: request.endDate,
+    unit: request.unit,
+    hours: request.hours,
+    requestedAt: request.requestedAt,
+    reason: request.reason,
+    status: request.status,
+    comment: request.comment,
+    daysTaken: request.daysTaken
+  };
+}
+
+function isActiveRequest_(request) {
+  return request.status === STATUS.LEAVE_REQUEST.PENDING || request.status === STATUS.LEAVE_REQUEST.APPROVED;
+}
+
 /**
- * 休暇申請を作成
+ * 休暇申請を作成する。
+ * @param {Object} employee ログイン者
+ * @param {Object} input {leaveTypeId, startDate, endDate, unit, hours, reason}
  */
-function createLeaveRequest(employeeId, leaveTypeId, startDate, endDate, unit, hours, reason) {
-  const employee = getEmployeeById(employeeId);
-  if (!employee) {
-    return errorResponse('従業員が見つかりません', 'EMPLOYEE_NOT_FOUND');
+function createLeaveRequest_(employee, input) {
+  const data = input || {};
+  const leaveType = getLeaveType_(data.leaveTypeId);
+  if (!leaveType) throw new AppError_('休暇種類が見つかりません', 'LEAVE_TYPE_NOT_FOUND');
+
+  const unit = String(data.unit || LEAVE_UNITS.FULL_DAY);
+  const validUnits = Object.keys(LEAVE_UNITS).map(function(k) { return LEAVE_UNITS[k]; });
+  if (validUnits.indexOf(unit) === -1) throw new AppError_('取得単位が正しくありません', 'INVALID_INPUT');
+  if ((unit === LEAVE_UNITS.AM || unit === LEAVE_UNITS.PM) && !leaveType.allowHalfDay) {
+    throw new AppError_(leaveType.name + 'は半日単位で取得できません', 'INVALID_INPUT');
   }
-  
-  const leaveType = getLeaveType(leaveTypeId);
-  if (!leaveType) {
-    return errorResponse('休暇種類が見つかりません', 'LEAVE_TYPE_NOT_FOUND');
+  if (unit === LEAVE_UNITS.HOURLY && !leaveType.allowHourly) {
+    throw new AppError_(leaveType.name + 'は時間単位で取得できません', 'INVALID_INPUT');
   }
-  
-  // 残日数チェック
-  const balance = getLeaveBalance(employeeId, leaveTypeId, getFiscalYear(new Date()));
-  const daysTaken = calculateDaysTaken(startDate, endDate, unit, hours);
-  
-  if (balance && balance.remaining < daysTaken) {
-    return errorResponse(`休暇残数が不足しています（残: ${balance.remaining}日, 申請: ${daysTaken}日）`, 'INSUFFICIENT_BALANCE');
+
+  const startDate = normalizeYmd_(data.startDate);
+  let endDate = normalizeYmd_(data.endDate || data.startDate);
+  if (!startDate || !endDate) throw new AppError_('日付が正しくありません', 'INVALID_INPUT');
+  if (unit !== LEAVE_UNITS.FULL_DAY) endDate = startDate;
+  if (endDate < startDate) throw new AppError_('終了日は開始日以降にしてください', 'INVALID_INPUT');
+  if (diffDaysYmd_(startDate, endDate) >= LEAVE_MAX_RANGE_DAYS_) {
+    throw new AppError_('一度に申請できる期間は1年以内です', 'INVALID_INPUT');
   }
-  
-  const now = getNow();
-  const requestId = generateId('REQ');
-  
-  const rowData = [
-    requestId,                    // 申請ID
-    employeeId,                   // 社員ID
-    leaveTypeId,                  // 休暇種類ID
-    formatDate(startDate),        // 開始日
-    formatDate(endDate),          // 終了日
-    unit,                         // 取得単位
-    hours || '',                  // 時間数
-    formatDateTime(now),          // 申請日時
-    reason,                       // 申請理由
-    STATUS.LEAVE_REQUEST.PENDING, // ステータス
-    '',                           // 承認者ID
-    '',                           // 承認日時
-    '',                           // 承認コメント
-    daysTaken                     // 取得日数
-  ];
-  
-  appendToSheet(SHEET_NAMES.LEAVE_REQUESTS, rowData);
-  
-  // 上長に通知メール送信（オプション）
+
+  const scheduledMinutes = getScheduledMinutes_(employee);
+  let hours = 0;
+  if (unit === LEAVE_UNITS.HOURLY) {
+    hours = Number(data.hours);
+    if (!Number.isInteger(hours) || hours < 1 || hours * 60 >= scheduledMinutes) {
+      throw new AppError_('時間数は1〜' + (Math.ceil(scheduledMinutes / 60) - 1) + 'の整数で入力してください', 'INVALID_INPUT');
+    }
+  }
+
+  const reason = sanitizeText_(data.reason, 500);
+  if (!reason) throw new AppError_('申請理由を入力してください', 'INVALID_INPUT');
+
+  const daysTaken = calcLeaveDays_(unit, startDate, endDate, hours, scheduledMinutes, isWorkingDay_);
+  if (daysTaken <= 0) throw new AppError_('指定した期間に勤務日が含まれていません', 'INVALID_INPUT');
+
+  const result = withLock_(function() {
+    const mine = getEmployeeLeaveRequests_(employee.id).filter(isActiveRequest_);
+
+    // 期間の重複
+    const conflict = mine.filter(function(r) {
+      return leaveRequestsConflict_({ startDate: startDate, endDate: endDate, unit: unit }, r);
+    })[0];
+    if (conflict) {
+      throw new AppError_('同じ期間に申請済みの休暇があります（' + conflict.startDate + '〜' + conflict.endDate + '）', 'DUPLICATE_REQUEST');
+    }
+
+    // 残数（申請中の分も差し引く）
+    const balance = getCurrentLeaveBalance_(employee.id, leaveType.id, todayYmd_());
+    if (isPaidLeaveType_(leaveType.id) && !balance) {
+      throw new AppError_('有給休暇の残数が登録されていません。管理者に確認してください', 'NO_BALANCE');
+    }
+    if (balance) {
+      const pendingDays = mine
+        .filter(function(r) { return r.status === STATUS.LEAVE_REQUEST.PENDING && sameId_(r.leaveTypeId, leaveType.id); })
+        .reduce(function(sum, r) { return sum + r.daysTaken; }, 0);
+      const available = balance.remaining - pendingDays;
+      if (available < daysTaken) {
+        throw new AppError_('休暇残数が不足しています（残: ' + balance.remaining + '日、申請中: ' + pendingDays +
+          '日、今回: ' + daysTaken + '日）', 'INSUFFICIENT_BALANCE');
+      }
+    }
+
+    // 時間単位年休は年5日分まで（年度単位で管理）
+    if (unit === LEAVE_UNITS.HOURLY && isPaidLeaveType_(leaveType.id)) {
+      const fy = getFiscalYear_(startDate);
+      const usedHours = mine
+        .filter(function(r) {
+          return r.unit === LEAVE_UNITS.HOURLY && sameId_(r.leaveTypeId, leaveType.id) && getFiscalYear_(r.startDate) === fy;
+        })
+        .reduce(function(sum, r) { return sum + r.hours; }, 0);
+      const limitHours = HOURLY_LEAVE_MAX_DAYS * Math.ceil(scheduledMinutes / 60);
+      if (usedHours + hours > limitHours) {
+        throw new AppError_('時間単位の有給休暇は年' + limitHours + '時間（5日分）までです（取得・申請済み: ' + usedHours + '時間）', 'HOURLY_LIMIT');
+      }
+    }
+
+    const requestId = generateId_('REQ');
+    appendRow_(SHEET_NAMES.LEAVE_REQUESTS, [
+      requestId,
+      employee.id,
+      leaveType.id,
+      startDate,
+      endDate,
+      unit,
+      unit === LEAVE_UNITS.HOURLY ? hours : '',
+      formatDateTime_(new Date()),
+      reason,
+      STATUS.LEAVE_REQUEST.PENDING,
+      '',
+      '',
+      '',
+      daysTaken
+    ]);
+    return requestId;
+  });
+
   if (employee.managerId) {
-    sendLeaveRequestNotification(requestId, employee, leaveType);
+    sendLeaveRequestNotification_(result, employee, leaveType);
   }
-  
-  return successResponse({
-    requestId: requestId,
-    employeeId: employeeId,
+
+  return {
+    requestId: result,
     leaveType: leaveType.name,
-    startDate: formatDate(startDate),
-    endDate: formatDate(endDate),
+    startDate: startDate,
+    endDate: endDate,
     daysTaken: daysTaken,
     status: STATUS.LEAVE_REQUEST.PENDING
-  }, '休暇申請が完了しました');
+  };
 }
 
-/**
- * 休暇申請を承認
- */
-function approveLeaveRequest(requestId, approverId, comment = '') {
-  const request = getLeaveRequest(requestId);
-  if (!request) {
-    return errorResponse('申請が見つかりません', 'REQUEST_NOT_FOUND');
-  }
-  
-  if (request.status !== STATUS.LEAVE_REQUEST.PENDING) {
-    return errorResponse('この申請は既に処理済みです', 'ALREADY_PROCESSED');
-  }
-  
-  // 承認権限チェック
-  if (!canApprove(approverId, request.employeeId)) {
-    return errorResponse('承認権限がありません', 'NO_PERMISSION');
-  }
-  
-  const now = getNow();
-  
-  // 申請を更新
-  updateLeaveRequest(requestId, {
-    status: STATUS.LEAVE_REQUEST.APPROVED,
-    approverId: approverId,
-    approvedAt: formatDateTime(now),
-    comment: comment
+/** 承認・却下の共通処理 */
+function decideLeaveRequest_(approver, requestId, approve, comment) {
+  const result = withLock_(function() {
+    const request = getLeaveRequest_(requestId);
+    if (!request) throw new AppError_('申請が見つかりません', 'REQUEST_NOT_FOUND');
+    if (request.status !== STATUS.LEAVE_REQUEST.PENDING) {
+      throw new AppError_('この申請は既に処理済みです', 'ALREADY_PROCESSED');
+    }
+    if (!canApprove_(approver, request.employeeId)) {
+      throw new AppError_('承認権限がありません', 'NO_PERMISSION');
+    }
+
+    if (approve) {
+      const balance = getCurrentLeaveBalance_(request.employeeId, request.leaveTypeId, todayYmd_());
+      if (isPaidLeaveType_(request.leaveTypeId) && !balance) {
+        throw new AppError_('有給休暇の残数が登録されていないため承認できません', 'NO_BALANCE');
+      }
+      if (balance) {
+        if (balance.remaining < request.daysTaken) {
+          throw new AppError_('休暇残数が不足しているため承認できません（残: ' + balance.remaining + '日）', 'INSUFFICIENT_BALANCE');
+        }
+        const cols = COLUMNS.LEAVE_BALANCE;
+        const row = copyRow_(balance.row, LEAVE_BALANCE_COLUMN_COUNT_);
+        const used = balance.used + request.daysTaken;
+        row[cols.USED] = used;
+        row[cols.REMAINING] = balance.carriedOver + balance.granted - used;
+        row[cols.UPDATED_AT] = todayYmd_();
+        writeRow_(SHEET_NAMES.LEAVE_BALANCE, balance.rowIndex, row);
+      }
+    }
+
+    const cols = COLUMNS.LEAVE_REQUESTS;
+    const row = copyRow_(request.row, LEAVE_REQUEST_COLUMN_COUNT_);
+    row[cols.STATUS] = approve ? STATUS.LEAVE_REQUEST.APPROVED : STATUS.LEAVE_REQUEST.REJECTED;
+    row[cols.APPROVER_ID] = approver.id;
+    row[cols.APPROVED_AT] = formatDateTime_(new Date());
+    row[cols.APPROVER_COMMENT] = sanitizeText_(comment, 500);
+    writeRow_(SHEET_NAMES.LEAVE_REQUESTS, request.rowIndex, row);
+    return request;
   });
-  
-  // 休暇残数を更新
-  updateLeaveBalance(
-    request.employeeId, 
-    request.leaveTypeId, 
-    getFiscalYear(new Date(request.startDate)),
-    request.daysTaken
-  );
-  
-  return successResponse({
-    requestId: requestId,
-    status: STATUS.LEAVE_REQUEST.APPROVED
-  }, '休暇申請を承認しました');
+
+  sendLeaveDecisionNotification_(result, approve, comment);
+  return {
+    requestId: result.requestId,
+    status: approve ? STATUS.LEAVE_REQUEST.APPROVED : STATUS.LEAVE_REQUEST.REJECTED
+  };
 }
 
-/**
- * 休暇申請を却下
- */
-function rejectLeaveRequest(requestId, approverId, comment = '') {
-  const request = getLeaveRequest(requestId);
-  if (!request) {
-    return errorResponse('申請が見つかりません', 'REQUEST_NOT_FOUND');
-  }
-  
-  if (request.status !== STATUS.LEAVE_REQUEST.PENDING) {
-    return errorResponse('この申請は既に処理済みです', 'ALREADY_PROCESSED');
-  }
-  
-  if (!canApprove(approverId, request.employeeId)) {
-    return errorResponse('承認権限がありません', 'NO_PERMISSION');
-  }
-  
-  const now = getNow();
-  
-  updateLeaveRequest(requestId, {
-    status: STATUS.LEAVE_REQUEST.REJECTED,
-    approverId: approverId,
-    approvedAt: formatDateTime(now),
-    comment: comment
+/** 承認待ち申請（管理者は全件、上長は直属の部下のみ） */
+function getPendingLeaveRequests_(approver) {
+  if (!hasRole_(approver, ROLES.MANAGER)) return [];
+  return getAllLeaveRequests_()
+    .filter(function(r) { return r.status === STATUS.LEAVE_REQUEST.PENDING && canApprove_(approver, r.employeeId); })
+    .sort(function(a, b) { return a.requestedAt < b.requestedAt ? -1 : 1; })
+    .map(toPublicLeaveRequest_);
+}
+
+// ========================================
+// 休暇残数
+// ========================================
+
+function rowToLeaveBalance_(row, rowIndex) {
+  const cols = COLUMNS.LEAVE_BALANCE;
+  return {
+    rowIndex: rowIndex,
+    row: row,
+    employeeId: normalizeId_(row[cols.EMPLOYEE_ID]),
+    leaveTypeId: normalizeId_(row[cols.LEAVE_TYPE_ID]),
+    year: toNumber_(row[cols.YEAR], 0),
+    carriedOver: toNumber_(row[cols.CARRIED_OVER], 0),
+    granted: toNumber_(row[cols.GRANTED], 0),
+    used: toNumber_(row[cols.USED], 0),
+    remaining: toNumber_(row[cols.REMAINING], 0)
+  };
+}
+
+function getAllLeaveBalances_() {
+  return memo_('derived:leave-balances', function() {
+    return getSheetRecords_(SHEET_NAMES.LEAVE_BALANCE).map(function(r) { return rowToLeaveBalance_(r.row, r.rowIndex); });
   });
-  
-  return successResponse({
-    requestId: requestId,
-    status: STATUS.LEAVE_REQUEST.REJECTED
-  }, '休暇申請を却下しました');
 }
 
 /**
- * 休暇種類を取得
+ * 現在有効な残数行（その時点の年度以前で最新の年度の行）。
+ * 有給は入社日基準で付与するため、付与年度の行が翌付与日まで有効になる。
  */
-function getLeaveType(leaveTypeId) {
-  const data = getSheetData(SHEET_NAMES.LEAVE_TYPES);
-  
-  for (const row of data) {
-    if (row[0] === leaveTypeId) {
+function getCurrentLeaveBalance_(employeeId, leaveTypeId, asOfYmd) {
+  const fy = getFiscalYear_(asOfYmd);
+  let current = null;
+  getAllLeaveBalances_().forEach(function(b) {
+    if (!sameId_(b.employeeId, employeeId) || !sameId_(b.leaveTypeId, leaveTypeId) || b.year > fy) return;
+    if (!current || b.year > current.year) current = b;
+  });
+  return current;
+}
+
+function getLeaveBalanceByYear_(employeeId, leaveTypeId, year) {
+  return getAllLeaveBalances_().filter(function(b) {
+    return sameId_(b.employeeId, employeeId) && sameId_(b.leaveTypeId, leaveTypeId) && b.year === year;
+  })[0] || null;
+}
+
+/** 従業員の現在有効な休暇残数（休暇種類ごと） */
+function getEmployeeLeaveBalances_(employeeId) {
+  const today = todayYmd_();
+  return getAllLeaveTypes_()
+    .map(function(type) {
+      const balance = getCurrentLeaveBalance_(employeeId, type.id, today);
+      if (!balance) return null;
       return {
-        id: row[0],
-        name: row[1],
-        isPaid: row[2] === '有給',
-        annualDays: row[3],
-        canCarryOver: row[4] === '可',
-        maxCarryOver: row[5],
-        allowHalfDay: row[6] === '可',
-        allowHourly: row[7] === '可',
-        advanceNotice: row[8],
-        note: row[9]
-      };
-    }
-  }
-  return null;
-}
-
-/**
- * 全休暇種類を取得
- */
-function getAllLeaveTypes() {
-  const data = getSheetData(SHEET_NAMES.LEAVE_TYPES);
-  
-  return data.map(row => ({
-    id: row[0],
-    name: row[1],
-    isPaid: row[2] === '有給',
-    annualDays: row[3],
-    canCarryOver: row[4] === '可',
-    maxCarryOver: row[5],
-    allowHalfDay: row[6] === '可',
-    allowHourly: row[7] === '可',
-    advanceNotice: row[8],
-    note: row[9]
-  }));
-}
-
-/**
- * 休暇申請を取得
- */
-function getLeaveRequest(requestId) {
-  const sheet = getSheet(SHEET_NAMES.LEAVE_REQUESTS);
-  const data = sheet.getDataRange().getValues();
-  const cols = COLUMNS.LEAVE_REQUESTS;
-  
-  for (let i = 1; i < data.length; i++) {
-    const row = data[i];
-    if (row[cols.REQUEST_ID] === requestId) {
-      return {
-        rowIndex: i + 1,
-        requestId: row[cols.REQUEST_ID],
-        employeeId: row[cols.EMPLOYEE_ID],
-        leaveTypeId: row[cols.LEAVE_TYPE_ID],
-        startDate: formatDate(row[cols.START_DATE]),
-        endDate: formatDate(row[cols.END_DATE]),
-        unit: row[cols.UNIT],
-        hours: row[cols.HOURS],
-        requestedAt: row[cols.REQUESTED_AT],
-        reason: row[cols.REASON],
-        status: row[cols.STATUS],
-        approverId: row[cols.APPROVER_ID],
-        approvedAt: row[cols.APPROVED_AT],
-        comment: row[cols.APPROVER_COMMENT],
-        daysTaken: row[cols.DAYS_TAKEN]
-      };
-    }
-  }
-  return null;
-}
-
-/**
- * 休暇申請を更新
- */
-function updateLeaveRequest(requestId, updates) {
-  const sheet = getSheet(SHEET_NAMES.LEAVE_REQUESTS);
-  const data = sheet.getDataRange().getValues();
-  const cols = COLUMNS.LEAVE_REQUESTS;
-  
-  for (let i = 1; i < data.length; i++) {
-    if (data[i][cols.REQUEST_ID] === requestId) {
-      const rowIndex = i + 1;
-      
-      if (updates.status !== undefined) {
-        sheet.getRange(rowIndex, cols.STATUS + 1).setValue(updates.status);
-      }
-      if (updates.approverId !== undefined) {
-        sheet.getRange(rowIndex, cols.APPROVER_ID + 1).setValue(updates.approverId);
-      }
-      if (updates.approvedAt !== undefined) {
-        sheet.getRange(rowIndex, cols.APPROVED_AT + 1).setValue(updates.approvedAt);
-      }
-      if (updates.comment !== undefined) {
-        sheet.getRange(rowIndex, cols.APPROVER_COMMENT + 1).setValue(updates.comment);
-      }
-      
-      return true;
-    }
-  }
-  return false;
-}
-
-/**
- * 休暇残数を取得
- */
-function getLeaveBalance(employeeId, leaveTypeId, year) {
-  const data = getSheetData(SHEET_NAMES.LEAVE_BALANCE);
-  const cols = COLUMNS.LEAVE_BALANCE;
-  
-  for (const row of data) {
-    if (row[cols.EMPLOYEE_ID] === employeeId && 
-        row[cols.LEAVE_TYPE_ID] === leaveTypeId && 
-        row[cols.YEAR] == year) {
-      return {
-        employeeId: row[cols.EMPLOYEE_ID],
-        leaveTypeId: row[cols.LEAVE_TYPE_ID],
-        year: row[cols.YEAR],
-        carriedOver: row[cols.CARRIED_OVER],
-        granted: row[cols.GRANTED],
-        used: row[cols.USED],
-        remaining: row[cols.REMAINING]
-      };
-    }
-  }
-  return null;
-}
-
-/**
- * 従業員の全休暇残数を取得
- */
-function getAllLeaveBalances(employeeId, year) {
-  const data = getSheetData(SHEET_NAMES.LEAVE_BALANCE);
-  const cols = COLUMNS.LEAVE_BALANCE;
-  
-  return data
-    .filter(row => row[cols.EMPLOYEE_ID] === employeeId && row[cols.YEAR] == year)
-    .map(row => {
-      const leaveType = getLeaveType(row[cols.LEAVE_TYPE_ID]);
-      return {
-        leaveTypeId: row[cols.LEAVE_TYPE_ID],
-        leaveTypeName: leaveType ? leaveType.name : row[cols.LEAVE_TYPE_ID],
-        carriedOver: row[cols.CARRIED_OVER],
-        granted: row[cols.GRANTED],
-        used: row[cols.USED],
-        remaining: row[cols.REMAINING]
-      };
-    });
-}
-
-/**
- * 休暇残数を更新
- */
-function updateLeaveBalance(employeeId, leaveTypeId, year, daysUsed) {
-  const sheet = getSheet(SHEET_NAMES.LEAVE_BALANCE);
-  const data = sheet.getDataRange().getValues();
-  const cols = COLUMNS.LEAVE_BALANCE;
-  
-  for (let i = 1; i < data.length; i++) {
-    const row = data[i];
-    if (row[cols.EMPLOYEE_ID] === employeeId && 
-        row[cols.LEAVE_TYPE_ID] === leaveTypeId && 
-        row[cols.YEAR] == year) {
-      
-      const rowIndex = i + 1;
-      const newUsed = row[cols.USED] + daysUsed;
-      const newRemaining = row[cols.CARRIED_OVER] + row[cols.GRANTED] - newUsed;
-      
-      sheet.getRange(rowIndex, cols.USED + 1).setValue(newUsed);
-      sheet.getRange(rowIndex, cols.REMAINING + 1).setValue(newRemaining);
-      sheet.getRange(rowIndex, cols.UPDATED_AT + 1).setValue(formatDate(getNow()));
-      
-      return true;
-    }
-  }
-  return false;
-}
-
-/**
- * 取得日数を計算
- */
-function calculateDaysTaken(startDate, endDate, unit, hours) {
-  if (unit === LEAVE_UNITS.FULL_DAY) {
-    const start = new Date(startDate);
-    const end = new Date(endDate);
-    let days = 0;
-    
-    for (let d = new Date(start); d <= end; d.setDate(d.getDate() + 1)) {
-      if (isWorkingDay(d)) {
-        days++;
-      }
-    }
-    return days;
-  }
-  
-  if (unit === LEAVE_UNITS.AM || unit === LEAVE_UNITS.PM) {
-    return 0.5;
-  }
-  
-  if (unit === LEAVE_UNITS.HOURLY && hours) {
-    return hours / 8; // 8時間 = 1日として計算
-  }
-  
-  return 1;
-}
-
-/**
- * 従業員の休暇申請一覧を取得
- */
-function getEmployeeLeaveRequests(employeeId, status = null) {
-  const data = getSheetData(SHEET_NAMES.LEAVE_REQUESTS);
-  const cols = COLUMNS.LEAVE_REQUESTS;
-  
-  return data
-    .filter(row => {
-      const matchEmployee = row[cols.EMPLOYEE_ID] === employeeId;
-      const matchStatus = status ? row[cols.STATUS] === status : true;
-      return matchEmployee && matchStatus;
-    })
-    .map(row => {
-      const leaveType = getLeaveType(row[cols.LEAVE_TYPE_ID]);
-      return {
-        requestId: row[cols.REQUEST_ID],
-        leaveTypeId: row[cols.LEAVE_TYPE_ID],
-        leaveTypeName: leaveType ? leaveType.name : row[cols.LEAVE_TYPE_ID],
-        startDate: formatDate(row[cols.START_DATE]),
-        endDate: formatDate(row[cols.END_DATE]),
-        unit: row[cols.UNIT],
-        hours: row[cols.HOURS],
-        requestedAt: row[cols.REQUESTED_AT],
-        reason: row[cols.REASON],
-        status: row[cols.STATUS],
-        daysTaken: row[cols.DAYS_TAKEN]
+        leaveTypeId: type.id,
+        leaveTypeName: type.name,
+        year: balance.year,
+        carriedOver: balance.carriedOver,
+        granted: balance.granted,
+        used: balance.used,
+        remaining: balance.remaining
       };
     })
-    .sort((a, b) => new Date(b.requestedAt) - new Date(a.requestedAt));
+    .filter(function(b) { return b !== null; });
 }
 
 /**
- * 承認待ち申請を取得（管理者・上長用）
+ * 年5日の年次有給休暇の取得義務（労基法39条7項）の状況。
+ * 付与日数が10日以上の場合、付与日から1年以内に5日取得させる必要がある。
+ * 時間単位の取得は5日に含めない。
  */
-function getPendingLeaveRequests(approverId) {
-  const data = getSheetData(SHEET_NAMES.LEAVE_REQUESTS);
-  const cols = COLUMNS.LEAVE_REQUESTS;
-  const isAdmin = hasPermission(approverId, 'admin');
-  
-  return data
-    .filter(row => {
-      if (row[cols.STATUS] !== STATUS.LEAVE_REQUEST.PENDING) return false;
-      if (isAdmin) return true;
-      
-      // 上長の場合、自分の部下の申請のみ
-      const applicant = getEmployeeById(row[cols.EMPLOYEE_ID]);
-      return applicant && applicant.managerId === approverId;
+function getAnnualLeaveObligation_(employee, asOfYmd) {
+  const asOf = asOfYmd || todayYmd_();
+  if (!employee || !employee.hireDate) return { applicable: false };
+  const grant = getLatestPaidLeaveGrant_(employee.hireDate, asOf);
+  if (!grant) return { applicable: false };
+  const balance = getLeaveBalanceByYear_(employee.id, getPaidLeaveTypeId_(), getFiscalYear_(grant.date));
+  const grantedDays = balance ? balance.granted : grant.days;
+  if (grantedDays < 10) return { applicable: false };
+
+  const deadline = addDaysYmd_(addMonthsYmd_(grant.date, 12), -1);
+  const taken = getEmployeeLeaveRequests_(employee.id, STATUS.LEAVE_REQUEST.APPROVED)
+    .filter(function(r) {
+      return isPaidLeaveType_(r.leaveTypeId) && r.unit !== LEAVE_UNITS.HOURLY &&
+        r.startDate >= grant.date && r.startDate <= deadline;
     })
-    .map(row => {
-      const employee = getEmployeeById(row[cols.EMPLOYEE_ID]);
-      const leaveType = getLeaveType(row[cols.LEAVE_TYPE_ID]);
-      return {
-        requestId: row[cols.REQUEST_ID],
-        employeeId: row[cols.EMPLOYEE_ID],
-        employeeName: employee ? employee.name : row[cols.EMPLOYEE_ID],
-        department: employee ? employee.department : '',
-        leaveTypeName: leaveType ? leaveType.name : row[cols.LEAVE_TYPE_ID],
-        startDate: formatDate(row[cols.START_DATE]),
-        endDate: formatDate(row[cols.END_DATE]),
-        unit: row[cols.UNIT],
-        requestedAt: row[cols.REQUESTED_AT],
-        reason: row[cols.REASON],
-        daysTaken: row[cols.DAYS_TAKEN]
-      };
-    })
-    .sort((a, b) => new Date(a.requestedAt) - new Date(b.requestedAt));
+    .reduce(function(sum, r) { return sum + r.daysTaken; }, 0);
+
+  return {
+    applicable: true,
+    grantDate: grant.date,
+    deadline: deadline,
+    requiredDays: ANNUAL_LEAVE_OBLIGATION_DAYS,
+    takenDays: taken,
+    shortfallDays: Math.max(0, ANNUAL_LEAVE_OBLIGATION_DAYS - taken)
+  };
 }
 
-/**
- * 休暇申請通知メール送信
- */
-function sendLeaveRequestNotification(requestId, employee, leaveType) {
-  const manager = getEmployeeById(employee.managerId);
+// ========================================
+// 通知
+// ========================================
+
+function sendLeaveRequestNotification_(requestId, employee, leaveType) {
+  const manager = getEmployeeById_(employee.managerId);
   if (!manager || !manager.email) return;
-  
-  const request = getLeaveRequest(requestId);
+  const request = getLeaveRequest_(requestId);
   if (!request) return;
-  
-  const subject = `【休暇申請】${employee.name}さんから休暇申請があります`;
-  const body = `
-${manager.name}様
 
-${employee.name}さんから以下の休暇申請がありました。
+  const subject = '【休暇申請】' + employee.name + 'さんから休暇申請があります';
+  const body = [
+    manager.name + '様',
+    '',
+    employee.name + 'さんから以下の休暇申請がありました。',
+    '',
+    '■申請内容',
+    '・休暇種類: ' + leaveType.name,
+    '・期間: ' + request.startDate + ' ～ ' + request.endDate,
+    '・取得単位: ' + request.unit + (request.unit === LEAVE_UNITS.HOURLY ? '（' + request.hours + '時間）' : ''),
+    '・日数: ' + request.daysTaken + '日',
+    '・理由: ' + request.reason,
+    '',
+    '勤怠管理システムにログインして承認処理をお願いします。'
+  ].join('\n');
+  sendMail_(manager.email, subject, body);
+}
 
-■申請内容
-・休暇種類: ${leaveType.name}
-・期間: ${request.startDate} ～ ${request.endDate}
-・取得単位: ${request.unit}
-・日数: ${request.daysTaken}日
-・理由: ${request.reason}
-
-勤怠管理システムにログインして承認処理をお願いします。
-  `.trim();
-  
-  try {
-    MailApp.sendEmail(manager.email, subject, body);
-  } catch (e) {
-    console.error('メール送信エラー:', e);
-  }
+function sendLeaveDecisionNotification_(request, approved, comment) {
+  const employee = getEmployeeById_(request.employeeId);
+  if (!employee || !employee.email) return;
+  const leaveType = getLeaveType_(request.leaveTypeId);
+  const label = approved ? '承認' : '却下';
+  const body = [
+    employee.name + '様',
+    '',
+    '以下の休暇申請が' + label + 'されました。',
+    '',
+    '・休暇種類: ' + (leaveType ? leaveType.name : request.leaveTypeId),
+    '・期間: ' + request.startDate + ' ～ ' + request.endDate,
+    '・日数: ' + request.daysTaken + '日',
+    comment ? '・コメント: ' + sanitizeText_(comment, 500) : ''
+  ].join('\n');
+  sendMail_(employee.email, '【休暇申請】' + label + 'されました', body);
 }
