@@ -373,9 +373,11 @@ function getAnnualLeaveObligation_(employee, asOfYmd) {
   const taken = getEmployeeLeaveRequests_(employee.id, STATUS.LEAVE_REQUEST.APPROVED)
     .filter(function(r) {
       return isPaidLeaveType_(r.leaveTypeId) && r.unit !== LEAVE_UNITS.HOURLY &&
-        r.startDate >= grant.date && r.startDate <= deadline;
+        r.startDate <= deadline && r.endDate >= grant.date;
     })
-    .reduce(function(sum, r) { return sum + r.daysTaken; }, 0);
+    .reduce(function(sum, r) {
+      return sum + countLeaveDaysWithin_(r, grant.date, deadline);
+    }, 0);
 
   return {
     applicable: true,
@@ -385,6 +387,21 @@ function getAnnualLeaveObligation_(employee, asOfYmd) {
     takenDays: taken,
     shortfallDays: Math.max(0, ANNUAL_LEAVE_OBLIGATION_DAYS - taken)
   };
+}
+
+/**
+ * 申請のうち、期間 [fromYmd, toYmd] に含まれる取得日数。
+ * 全日の申請は期間と重なる部分の勤務日数だけを数える（期間をまたぐ申請に対応）。
+ * 半日・時間単位は取得日が期間内なら申請の日数をそのまま数える。
+ */
+function countLeaveDaysWithin_(request, fromYmd, toYmd) {
+  if (request.endDate < fromYmd || request.startDate > toYmd) return 0;
+  if (request.unit !== LEAVE_UNITS.FULL_DAY) {
+    return request.startDate >= fromYmd && request.startDate <= toYmd ? request.daysTaken : 0;
+  }
+  const from = request.startDate > fromYmd ? request.startDate : fromYmd;
+  const to = request.endDate < toYmd ? request.endDate : toYmd;
+  return calcLeaveDays_(LEAVE_UNITS.FULL_DAY, from, to, 0, 0, isWorkingDay_);
 }
 
 // ========================================

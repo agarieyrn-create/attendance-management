@@ -234,15 +234,7 @@ function aggregateMonth_(yearMonth) {
         const isPaid = sameId_(request.leaveTypeId, paidTypeId);
         const isAbsence = sameId_(request.leaveTypeId, absenceTypeId);
         if (!isPaid && !isAbsence) return;
-        if (request.endDate < firstDay || request.startDate > lastDay) return;
-        let days;
-        if (request.unit === LEAVE_UNITS.FULL_DAY) {
-          const from = request.startDate > firstDay ? request.startDate : firstDay;
-          const to = request.endDate < lastDay ? request.endDate : lastDay;
-          days = calcLeaveDays_(LEAVE_UNITS.FULL_DAY, from, to, 0, 0, isWorkingDay_);
-        } else {
-          days = request.daysTaken;
-        }
+        const days = countLeaveDaysWithin_(request, firstDay, lastDay);
         if (isPaid) paidLeaveDays += days;
         if (isAbsence) absentDays += days;
       });
@@ -318,14 +310,20 @@ function grantPaidLeaves_(asOfYmd) {
 
     getActiveEmployees_().forEach(function(employee) {
       if (!employee.hireDate) return;
-      getPaidLeaveGrantSchedule_(employee.hireDate, asOfYmd)
+      const schedule = getPaidLeaveGrantSchedule_(employee.hireDate, asOfYmd);
+      schedule
         .filter(function(g) { return g.date > from; })
         .forEach(function(grant) {
           const year = getFiscalYear_(grant.date);
           if (getLeaveBalanceByYear_(employee.id, paidTypeId, year)) return;
 
-          const previous = getCurrentLeaveBalance_(employee.id, paidTypeId, addDaysYmd_(grant.date, -1));
-          const carriedOver = previous && previous.year < year ? calcPaidLeaveCarryOver_(previous, maxCarryOver) : 0;
+          // 繰り越せるのは直前の付与期間の行だけ。その行がない場合に、さらに古い（時効済みの）
+          // 付与分を拾って繰り越さないよう、直前の付与日の年度の行に限定する
+          const previousGrant = grant.index > 0 ? schedule[grant.index - 1] : null;
+          const previous = previousGrant
+            ? getLeaveBalanceByYear_(employee.id, paidTypeId, getFiscalYear_(previousGrant.date))
+            : null;
+          const carriedOver = previous ? calcPaidLeaveCarryOver_(previous, maxCarryOver) : 0;
           appendRow_(SHEET_NAMES.LEAVE_BALANCE, [
             employee.id,
             paidTypeId,

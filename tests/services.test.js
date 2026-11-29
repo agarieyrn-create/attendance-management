@@ -27,6 +27,10 @@ function attendanceRow(id, employeeId, date, clockIn, clockOut, actual, overtime
   return [id, employeeId, date, clockIn, clockOut, 60, 'WP001', '通常', '8:00', actual, overtime, '0:00', '0:00', '', 'Web', ''];
 }
 
+function approvedLeaveRow(id, employeeId, start, end, days) {
+  return [id, employeeId, 'LEAVE001', start, end, '全日', '', '2025/09/01 09:00:00', '私用', '承認', 'EMP001', '2025/09/01 10:00:00', '', days];
+}
+
 // ========================================
 // 公開範囲
 // ========================================
@@ -296,6 +300,21 @@ test('有給付与: 入社6か月後に10日・二重付与しない・繰越は
   assert.deepEqual(plain(latest.slice(0, 7)), ['EMP002', 'LEAVE001', 2026, 14, 18, 0, 32]);
 });
 
+test('有給付与: 直前の付与期間の行がない場合、それより古い（時効済みの）付与分は繰り越さない', () => {
+  const env = setup('2026-10-01T00:10', { activeUserEmail: 'owner@example.com' });
+  const balances = env.sheet('休暇残数');
+  // EMP002 の 2025 年度（直前の付与期間）の行を消し、2024 年度の行だけ残す
+  balances.data = balances.data.filter((r) => !(r[0] === 'EMP002' && r[2] === 2025));
+  balances.data.push(['EMP002', 'LEAVE001', 2024, 0, 16, 6, 10, '2024/10/01']);
+  env.context.clearMemo_();
+
+  env.context.dailyLeaveGrantCheck();
+  const rows = balances.rows().filter((r) => r[0] === 'EMP002' && r[2] === 2026);
+  assert.equal(rows.length, 1);
+  assert.deepEqual(plain(rows[0].slice(0, 7)), ['EMP002', 'LEAVE001', 2026, 0, 18, 0, 18],
+    '修正前は 2024 年度の残り 10 日が繰り越されていた');
+});
+
 test('年5日の取得義務', () => {
   const env = setup('2025-11-25T09:00');
   const employee = env.context.getEmployeeById_('EMP002');
@@ -304,6 +323,19 @@ test('年5日の取得義務', () => {
   assert.equal(ob.grantDate, '2025/10/01');
   assert.equal(ob.deadline, '2026/09/30');
   assert.equal(ob.shortfallDays, 5);
+});
+
+test('年5日の取得義務: 付与日・期限をまたぐ休暇は期間内の勤務日だけ数える', () => {
+  const env = setup('2025-11-25T09:00');
+  const requests = env.sheet('休暇申請');
+  // 付与日 2025/10/01 をまたぐ 9/29(月)〜10/3(金): 新しい期間に入るのは 10/1〜10/3 の3日
+  requests.data.push(approvedLeaveRow('REQ-A', 'EMP002', '2025/09/29', '2025/10/03', 5));
+  // 期限 2026/09/30 をまたぐ 9/29(火)〜10/2(金): 期間内は 9/29・9/30 の2日
+  requests.data.push(approvedLeaveRow('REQ-B', 'EMP002', '2026/09/29', '2026/10/02', 4));
+
+  const ob = plain(env.context.getAnnualLeaveObligation_(env.context.getEmployeeById_('EMP002'), '2025/11/25'));
+  assert.equal(ob.takenDays, 5, '3日＋2日（修正前は開始日だけで判定して 0＋4 日になっていた）');
+  assert.equal(ob.shortfallDays, 0);
 });
 
 // ========================================
@@ -327,6 +359,30 @@ test('36協定: 法定時間外で判定し、同じ状態ではメールを再�
   assert.match(sent[0].to, /user3@example\.com/);
   env.context.dailyCheck36Agreement();
   assert.equal(env.mails.filter((m) => m.subject.indexOf('36協定') !== -1).length, 1);
+});
+
+test('36協定: 月次の端数処理を設定しても、判定は丸める前の時間で行う', () => {
+  const env = setup('2025-11-28T09:00', { activeUserEmail: 'owner@example.com' });
+  env.sheet('設定').data.push(['OVERTIME_MONTHLY_ROUND', '30分単位']);
+  const sheet = env.sheet('勤怠記録');
+  // 13 時間勤務 × 9 日（法定時間外 5h/日 = 45h）＋ 8:10 勤務 × 1 日（10分）= 45:10
+  ['04', '05', '06', '07', '10', '11', '12', '13', '14'].forEach((d, i) =>
+    sheet.data.push(attendanceRow('ATT' + i, 'EMP003', '2025/11/' + d, '08:00', '22:00', '13:00', '5:00')));
+  sheet.data.push(attendanceRow('ATT9', 'EMP003', '2025/11/17', '09:00', '18:10', '8:10', '0:10'));
+  env.context.clearMemo_();
+
+  const check = plain(env.context.check36Agreement_(env.context.getEmployeeById_('EMP003'), '2025/11'));
+  assert.equal(check.monthlyOvertime, '45:10');
+  assert.equal(check.specialMonthCount, 1, '修正前は 45:00 に丸められて回数に数えられなかった');
+
+  const summary = plain(env.context.apiGetOvertimeSummary(login(env, 'EMP003', 'user-pass-1'))).data;
+  assert.equal(summary.monthly.overtime, '45:10');
+
+  // 賃金計算用の月次集計の「月間法定時間外」だけは端数処理する
+  env.context.aggregateMonth_('2025/11');
+  const row = env.sheet('月次集計').rows().find((r) => r[0] === 'EMP003');
+  assert.equal(row[15], '45:00');
+  assert.equal(row[13], '45:10', '協定期間の累計は丸めない');
 });
 
 test('月次集計: 再実行しても行が重複しない', () => {

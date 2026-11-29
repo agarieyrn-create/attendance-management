@@ -105,15 +105,23 @@ function getMonthlyTotals_(employeeId, yearMonth) {
   return getMonthlyTotalsMap_(employeeId)[yearMonth] || EMPTY_MONTH_TOTALS_;
 }
 
-/** 月次の端数処理を適用した法定時間外（分） */
-function getRoundedLegalOvertime_(employeeId, yearMonth) {
-  return roundMonthlyOvertime_(getMonthlyTotals_(employeeId, yearMonth).legalOvertimeMinutes, getMonthlyRoundingMode_());
+/** 月の法定時間外（分）。端数処理をしない実労働ベースの値で、36協定の判定に使う */
+function getLegalOvertime_(employeeId, yearMonth) {
+  return getMonthlyTotals_(employeeId, yearMonth).legalOvertimeMinutes;
 }
 
-/** 協定期間（開始月〜対象月）の法定時間外合計（分） */
+/**
+ * 月次の端数処理を適用した法定時間外（分）。賃金計算用（月次集計）にだけ使う。
+ * 36協定の判定に使うと、丸めで上限超えを見逃したり誤検知したりするため使わないこと。
+ */
+function getRoundedLegalOvertime_(employeeId, yearMonth) {
+  return roundMonthlyOvertime_(getLegalOvertime_(employeeId, yearMonth), getMonthlyRoundingMode_());
+}
+
+/** 協定期間（開始月〜対象月）の法定時間外合計（分・端数処理なし） */
 function getPeriodLegalOvertime_(employeeId, yearMonth) {
   return listYearMonths_(periodStartYm_(yearMonth, getAgreementStartMonth_()), yearMonth)
-    .reduce(function(sum, ym) { return sum + getRoundedLegalOvertime_(employeeId, ym); }, 0);
+    .reduce(function(sum, ym) { return sum + getLegalOvertime_(employeeId, ym); }, 0);
 }
 
 // ========================================
@@ -140,12 +148,12 @@ function check36Agreement_(employee, yearMonth) {
     const m = addMonthsYm_(ym, -i);
     recentMonths.push({
       yearMonth: m,
-      overtimeMinutes: getRoundedLegalOvertime_(employee.id, m),
+      overtimeMinutes: getLegalOvertime_(employee.id, m),
       holidayMinutes: getMonthlyTotals_(employee.id, m).legalHolidayMinutes
     });
   }
   const periodMonths = listYearMonths_(periodStartYm_(ym, getAgreementStartMonth_()), ym).map(function(m) {
-    return { yearMonth: m, overtimeMinutes: getRoundedLegalOvertime_(employee.id, m) };
+    return { yearMonth: m, overtimeMinutes: getLegalOvertime_(employee.id, m) };
   });
 
   const result = evaluate36Agreement_(agreement, recentMonths, periodMonths);
@@ -237,7 +245,7 @@ function getOvertimeSummary_(employee) {
   const totals = getMonthlyTotals_(employee.id, ym);
   const check = check36Agreement_(employee, ym);
   const agreement = check.agreement;
-  const monthlyLegal = getRoundedLegalOvertime_(employee.id, ym);
+  const monthlyLegal = getLegalOvertime_(employee.id, ym);
   const yearlyLegal = getPeriodLegalOvertime_(employee.id, ym);
   const percentage = function(minutes, limitHours) {
     return limitHours > 0 ? Math.round(minutes / 60 / limitHours * 100) : null;
