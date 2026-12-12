@@ -86,15 +86,15 @@ function buildServer(documents) {
 }
 
 // ---------- 画面 ----------
-function buildIndex() {
+function buildIndex(v) {
   let html = read('index.html');
   const css = read('css.html');
   const js = read('javascript.html');
   html = html.replace("<?!= include_('css'); ?>", () => css + '\n  <link rel="stylesheet" href="demo.css">');
   html = html.replace("<?!= include_('javascript'); ?>", () => [
-    '<script src="gas-shim.js"></script>',
-    '  <script src="server.js"></script>',
-    '  <script src="demo.js"></script>',
+    '<script src="gas-shim.js?v=' + v['gas-shim.js'] + '"></script>',
+    '  <script src="server.js?v=' + v['server.js'] + '"></script>',
+    '  <script src="demo.js?v=' + v['demo.js'] + '"></script>',
     '  ' + js
   ].join('\n'));
   html = html.replace('<title>勤怠管理システム</title>', [
@@ -109,7 +109,12 @@ function buildIndex() {
 
 fs.mkdirSync(outDir, { recursive: true });
 const documents = buildDocuments();
-fs.writeFileSync(path.join(outDir, 'index.html'), buildIndex());
 fs.writeFileSync(path.join(outDir, 'server.js'), buildServer(documents));
 ['gas-shim.js', 'demo.js', 'demo.css'].forEach((f) => fs.copyFileSync(path.join(ROOT, 'demo', f), path.join(outDir, f)));
+// 更新したときに古いファイルがブラウザに残らないよう、中身から作った版番号を付ける
+const versions = {};
+['gas-shim.js', 'server.js', 'demo.js', 'demo.css'].forEach((f) => {
+  versions[f] = require('crypto').createHash('sha256').update(fs.readFileSync(path.join(outDir, f))).digest('hex').slice(0, 10);
+});
+fs.writeFileSync(path.join(outDir, 'index.html'), buildIndex(versions));
 console.log('built demo to ' + outDir);
