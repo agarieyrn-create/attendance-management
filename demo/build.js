@@ -90,7 +90,7 @@ function buildIndex(v) {
   let html = read('index.html');
   const css = read('css.html');
   const js = read('javascript.html');
-  html = html.replace("<?!= include_('css'); ?>", () => css + '\n  <link rel="stylesheet" href="demo.css">');
+  html = html.replace("<?!= include_('css'); ?>", () => css + '\n  <link rel="stylesheet" href="demo.css?v=' + v['demo.css'] + '">');
   html = html.replace("<?!= include_('javascript'); ?>", () => [
     '<script src="gas-shim.js?v=' + v['gas-shim.js'] + '"></script>',
     '  <script src="server.js?v=' + v['server.js'] + '"></script>',
