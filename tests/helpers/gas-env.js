@@ -68,8 +68,9 @@ class FakeRange {
 }
 
 class FakeSheet {
-  constructor(name, data) {
+  constructor(name, data, sheetId) {
     this.name = name;
+    this.sheetId = sheetId;
     this.data = (data || []).map((row) => row.slice());
     this.writes = 0;
   }
@@ -106,6 +107,10 @@ class FakeSheet {
     return this.name;
   }
 
+  getSheetId() {
+    return this.sheetId;
+  }
+
   /** ヘッダーを除いた行 */
   rows() {
     return this.data.slice(1);
@@ -115,8 +120,10 @@ class FakeSheet {
 class FakeSpreadsheet {
   constructor(sheets) {
     this.sheets = {};
+    this.nextSheetId = 1;
+    this.id = 'test-spreadsheet';
     Object.keys(sheets || {}).forEach((name) => {
-      this.sheets[name] = new FakeSheet(name, sheets[name]);
+      this.sheets[name] = new FakeSheet(name, sheets[name], this.nextSheetId++);
     });
   }
 
@@ -125,8 +132,16 @@ class FakeSpreadsheet {
   }
 
   insertSheet(name) {
-    this.sheets[name] = new FakeSheet(name, []);
+    this.sheets[name] = new FakeSheet(name, [], this.nextSheetId++);
     return this.sheets[name];
+  }
+
+  getSheetById(sheetId) {
+    return Object.values(this.sheets).find((sheet) => sheet.getSheetId() === sheetId) || null;
+  }
+
+  getId() {
+    return this.id;
   }
 
   getSpreadsheetTimeZone() {
@@ -155,6 +170,67 @@ function createGasEnvironment(options) {
     activeUserEmail: opts.activeUserEmail || '',
     effectiveUserEmail: opts.effectiveUserEmail || 'owner@example.com'
   };
+  let failNextBatchUpdateForSheetName = null;
+
+  function cellValue(cell) {
+    const userValue = cell && cell.userEnteredValue;
+    if (!userValue) return '';
+    if (Object.prototype.hasOwnProperty.call(userValue, 'stringValue')) return userValue.stringValue;
+    if (Object.prototype.hasOwnProperty.call(userValue, 'numberValue')) return userValue.numberValue;
+    throw new Error('Unsupported fake Sheets userEnteredValue');
+  }
+
+  function batchUpdate(body, spreadsheetId) {
+    if (spreadsheetId !== spreadsheet.getId()) throw new Error('Unknown fake spreadsheet ID');
+    const requests = body && body.requests;
+    if (!Array.isArray(requests)) throw new Error('Invalid fake Sheets batchUpdate body');
+
+    const staged = new Map();
+    const getStaged = (sheetId) => {
+      const sheet = spreadsheet.getSheetById(sheetId);
+      if (!sheet) throw new Error('Unknown fake sheet ID');
+      if (!staged.has(sheetId)) staged.set(sheetId, { sheet, data: sheet.data.map((row) => row.slice()) });
+      return staged.get(sheetId);
+    };
+
+    requests.forEach((request) => {
+      if (request.appendCells) {
+        const spec = request.appendCells;
+        const target = getStaged(spec.sheetId);
+        (spec.rows || []).forEach((rowData) => {
+          target.data.push((rowData.values || []).map(cellValue));
+        });
+        return;
+      }
+      if (request.updateCells) {
+        const spec = request.updateCells;
+        const target = getStaged(spec.start.sheetId);
+        (spec.rows || []).forEach((rowData, rowOffset) => {
+          const rowIndex = spec.start.rowIndex + rowOffset;
+          while (target.data.length <= rowIndex) target.data.push([]);
+          (rowData.values || []).forEach((cell, colOffset) => {
+            const colIndex = spec.start.columnIndex + colOffset;
+            while (target.data[rowIndex].length <= colIndex) target.data[rowIndex].push('');
+            target.data[rowIndex][colIndex] = cellValue(cell);
+          });
+        });
+        return;
+      }
+      throw new Error('Unsupported fake Sheets batchUpdate request');
+    });
+
+    const failingSheet = spreadsheet.getSheetByName(failNextBatchUpdateForSheetName);
+    if (failingSheet && staged.has(failingSheet.getSheetId())) {
+      failNextBatchUpdateForSheetName = null;
+      throw new Error('Injected fake Sheets batchUpdate failure');
+    }
+
+    staged.forEach(({ sheet, data }) => {
+      sheet.data = data;
+      sheet.writes++;
+    });
+    return { replies: requests.map(() => ({})) };
+  }
 
   const sandbox = {
     console: { log() {}, warn() {}, error() {}, info() {} },
@@ -163,6 +239,9 @@ function createGasEnvironment(options) {
       openById: () => spreadsheet,
       getActiveSpreadsheet: () => null,
       flush() {}
+    },
+    Sheets: {
+      Spreadsheets: { batchUpdate }
     },
     PropertiesService: {
       getScriptProperties: () => ({
@@ -251,6 +330,9 @@ function createGasEnvironment(options) {
     },
     setActiveUser(email) {
       state.activeUserEmail = email || '';
+    },
+    failNextBatchUpdateForSheet(name) {
+      failNextBatchUpdateForSheetName = name;
     },
     sheet(name) {
       return spreadsheet.getSheetByName(name);

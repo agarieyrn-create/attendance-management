@@ -14,6 +14,7 @@ var leaveTypesCache = null;
 var pendingRequestsCache = null;
 var currentApprovalRequest = null;
 var documentCache = {};
+var attendanceRecordMap = {};
 var loadingCount = 0;
 var passwordChangeRequired = false;
 
@@ -118,6 +119,15 @@ function setupEventListeners() {
       closeModalById(closer.getAttribute('data-close'));
     }
   });
+
+  // 勤怠記録の修正ボタン
+  document.getElementById('attendance-body').addEventListener('click', function(e) {
+    var btn = e.target.closest ? e.target.closest('button[data-edit-date]') : null;
+    if (btn) {
+      openAttendanceEditModal(btn.getAttribute('data-edit-date'));
+    }
+  });
+  document.getElementById('attendance-edit-form').addEventListener('submit', handleAttendanceEditSubmit);
 
   // 承認待ち一覧・従業員一覧のボタン（イベント委譲。インラインの onclick に値を埋め込まない）
   document.getElementById('pending-requests-body').addEventListener('click', function(e) {
@@ -248,6 +258,7 @@ function resetClientState() {
   pendingRequestsCache = null;
   cacheTimestamp = null;
   leaveTypesCache = null;
+  attendanceRecordMap = {};
   documentCache = {};
 }
 
@@ -302,14 +313,14 @@ function completeLogin(session) {
   updateMenuVisibility();
 
   document.getElementById('login-screen').classList.remove('active');
-  document.getElementById('main-screen').classList.add('active');
+  document.getElementById('main-screen').classList.toggle('active', !session.mustChangePassword);
   showLoginMessage('');
-
-  navigateTo('dashboard');
 
   if (session.mustChangePassword) {
     openPasswordModal(true);
+    return;
   }
+  navigateTo('dashboard');
 }
 
 function handleLogout() {
@@ -365,8 +376,13 @@ function handlePasswordChange(e) {
     if (result && result.token) {
       saveToken(result.token);
     }
+    var changeWasRequired = passwordChangeRequired;
     passwordChangeRequired = false;
     closeModalById('password-modal');
+    if (changeWasRequired) {
+      document.getElementById('main-screen').classList.add('active');
+      navigateTo('dashboard');
+    }
     showToast('パスワードを変更しました', 'success');
   });
 }
@@ -634,6 +650,7 @@ function renderAttendanceTable(records, yearMonth) {
   for (var i = 0; i < records.length; i++) {
     recordMap[records[i].date] = records[i];
   }
+  attendanceRecordMap = recordMap;
 
   for (var day = 1; day <= daysInMonth; day++) {
     var date = new Date(year, month - 1, day);
@@ -653,6 +670,19 @@ function renderAttendanceTable(records, yearMonth) {
       record ? (record.note || '') : ''
     ]);
 
+    // 今日以前の日だけ修正できる（サーバー側でも未来日は拒否する）
+    var editTd = document.createElement('td');
+    if (dateStr <= todayYmdLocal()) {
+      var editBtn = document.createElement('button');
+      editBtn.type = 'button';
+      editBtn.className = 'btn btn-sm btn-outline';
+      editBtn.setAttribute('data-edit-date', dateStr);
+      editBtn.setAttribute('aria-label', dateStr + ' の勤怠を修正');
+      editBtn.textContent = '修正';
+      editTd.appendChild(editBtn);
+    }
+    tr.appendChild(editTd);
+
     if (dayOfWeek === 0 || dayOfWeek === 6) {
       tr.classList.add('weekend');
     }
@@ -666,6 +696,61 @@ function renderAttendanceTable(records, yearMonth) {
   }
 
   replaceChildren(tbody, fragment);
+}
+
+function todayYmdLocal() {
+  var d = new Date();
+  return d.getFullYear() + '/' + String(d.getMonth() + 1).padStart(2, '0') + '/' + String(d.getDate()).padStart(2, '0');
+}
+
+// 打刻忘れ・打刻ミスを本人が修正する（サーバーは管理者による他の従業員の修正も受け付ける）
+function openAttendanceEditModal(dateStr) {
+  var record = attendanceRecordMap[dateStr] || null;
+  document.getElementById('attendance-edit-form').reset();
+  document.getElementById('attendance-edit-date').value = dateStr;
+  document.getElementById('attendance-edit-date-label').textContent =
+    dateStr + ' の勤怠を修正します。修正内容と理由は修正履歴に残ります。';
+  document.getElementById('attendance-edit-in').value = record && record.clockIn ? padTime(record.clockIn) : '';
+  document.getElementById('attendance-edit-out').value = record && record.clockOut ? padTime(record.clockOut) : '';
+  document.getElementById('attendance-edit-break').value =
+    record && record.breakMinutes !== '' && record.breakMinutes !== null && record.breakMinutes !== undefined ? record.breakMinutes : '';
+  document.getElementById('attendance-edit-note').value = record && record.note ? record.note : '';
+  document.getElementById('attendance-edit-modal').classList.add('active');
+  document.getElementById(record && record.clockIn ? 'attendance-edit-out' : 'attendance-edit-in').focus();
+}
+
+function padTime(value) {
+  var m = String(value).match(/^(\d{1,2}):(\d{2})/);
+  return m ? String(m[1]).padStart(2, '0') + ':' + m[2] : '';
+}
+
+function handleAttendanceEditSubmit(e) {
+  e.preventDefault();
+  var breakValue = document.getElementById('attendance-edit-break').value;
+  var data = {
+    date: document.getElementById('attendance-edit-date').value,
+    clockIn: document.getElementById('attendance-edit-in').value,
+    clockOut: document.getElementById('attendance-edit-out').value,
+    note: document.getElementById('attendance-edit-note').value,
+    reason: document.getElementById('attendance-edit-reason').value
+  };
+  if (breakValue !== '') data.breakMinutes = parseInt(breakValue, 10);
+
+  if (!data.clockIn || !data.clockOut) {
+    showToast('出勤と退勤の時刻を入力してください', 'warning');
+    return;
+  }
+  if (!data.reason.trim()) {
+    showToast('修正理由を入力してください', 'warning');
+    return;
+  }
+
+  callApi('apiUpdateAttendance', [data], function() {
+    showToast('勤怠を修正しました', 'success');
+    closeModalById('attendance-edit-modal');
+    invalidateCache();
+    loadAttendanceData();
+  });
 }
 
 function calculateMonthlyStats(records) {
@@ -1117,8 +1202,8 @@ function closeModalById(id) {
     return;
   }
   if (id === 'password-modal' && passwordChangeRequired) {
-    showToast('一時パスワードのままです。後で必ず変更してください', 'warning');
     passwordChangeRequired = false;
+    handleLogout();
   }
   var modal = document.getElementById(id);
   if (modal) {
@@ -1244,6 +1329,29 @@ function openDocument(docId) {
 }
 
 function displayDocument(doc) {
+  var iframe = document.getElementById('document-iframe');
+  var openButton = document.getElementById('open-doc-new-tab');
+  document.getElementById('document-title').textContent = doc.title || '';
+
+  if (typeof doc.content === 'string') {
+    var safeContent = sanitizeDocumentContent(doc.content);
+    var html = '<!doctype html><html lang="ja"><head><meta charset="utf-8">' +
+      '<meta name="viewport" content="width=device-width,initial-scale=1">' +
+      '<meta http-equiv="Content-Security-Policy" content="default-src \'none\'; style-src \'unsafe-inline\'">' +
+      '<style>body{font:16px/1.7 system-ui,sans-serif;color:#222;padding:24px;max-width:900px;margin:0 auto}' +
+      'table{border-collapse:collapse;max-width:100%}th,td{border:1px solid #bbb;padding:6px 9px}' +
+      'pre{white-space:pre-wrap;overflow-wrap:anywhere}</style></head><body>' + safeContent + '</body></html>';
+    iframe.removeAttribute('src');
+    iframe.setAttribute('sandbox', 'allow-same-origin allow-modals');
+    iframe.dataset.documentType = 'legacy';
+    iframe.srcdoc = html;
+    openButton.classList.add('hidden');
+    openButton.onclick = null;
+    document.getElementById('document-loading').classList.add('hidden');
+    document.getElementById('document-modal').classList.add('active');
+    return;
+  }
+
   var docUrl = String(doc.url || '');
   if (!/^https:\/\/docs\.google\.com\//.test(docUrl)) {
     showToast('ドキュメントのURLが不正です', 'error');
@@ -1251,9 +1359,12 @@ function displayDocument(doc) {
     return;
   }
 
-  document.getElementById('document-title').textContent = doc.title;
-  document.getElementById('document-iframe').src = docUrl.replace('/edit', '/preview');
-  document.getElementById('open-doc-new-tab').onclick = function() {
+  iframe.removeAttribute('srcdoc');
+  iframe.removeAttribute('sandbox');
+  iframe.dataset.documentType = 'google';
+  iframe.src = docUrl.replace('/edit', '/preview');
+  openButton.classList.remove('hidden');
+  openButton.onclick = function() {
     window.open(docUrl, '_blank', 'noopener');
   };
 
@@ -1263,18 +1374,79 @@ function displayDocument(doc) {
 
 function closeDocumentModal() {
   document.getElementById('document-modal').classList.remove('active');
-  document.getElementById('document-iframe').src = 'about:blank';
+  var iframe = document.getElementById('document-iframe');
+  iframe.removeAttribute('srcdoc');
+  iframe.removeAttribute('sandbox');
+  iframe.dataset.documentType = '';
+  iframe.src = 'about:blank';
+  var openButton = document.getElementById('open-doc-new-tab');
+  openButton.classList.remove('hidden');
+  openButton.onclick = null;
 }
 
 function printDocument() {
   var iframe = document.getElementById('document-iframe');
-  if (iframe && iframe.src && iframe.src !== 'about:blank') {
+  if (iframe && iframe.dataset.documentType === 'legacy') {
+    try {
+      iframe.contentWindow.print();
+    } catch (e) {
+      showToast('印刷を開始できませんでした', 'error');
+    }
+  } else if (iframe && iframe.src && iframe.src !== 'about:blank') {
     try {
       iframe.contentWindow.print();
     } catch (e) {
       window.open(iframe.src, '_blank', 'noopener');
     }
   }
+}
+
+/** 旧形式の本文から、印刷と表示に必要な要素だけを組み立て直す。 */
+function sanitizeDocumentContent(html) {
+  var template = document.createElement('template');
+  template.innerHTML = String(html || '');
+  var allowed = {
+    A: 1, B: 1, BLOCKQUOTE: 1, BR: 1, CODE: 1, DIV: 1, EM: 1, H1: 1, H2: 1, H3: 1,
+    H4: 1, H5: 1, H6: 1, HR: 1, I: 1, LI: 1, OL: 1, P: 1, PRE: 1, S: 1,
+    SPAN: 1, STRONG: 1, SUB: 1, SUP: 1, TABLE: 1, TBODY: 1, TD: 1, TH: 1,
+    THEAD: 1, TR: 1, U: 1, UL: 1
+  };
+  var dropSubtree = {
+    AUDIO: 1, BASE: 1, BUTTON: 1, CANVAS: 1, EMBED: 1, FORM: 1, IFRAME: 1,
+    IMG: 1, INPUT: 1, LINK: 1, MATH: 1, META: 1, OBJECT: 1, SCRIPT: 1,
+    SELECT: 1, SOURCE: 1, STYLE: 1, SVG: 1, TEXTAREA: 1, VIDEO: 1
+  };
+
+  function copyNode(source, target) {
+    if (source.nodeType === 3) {
+      target.appendChild(document.createTextNode(source.nodeValue));
+      return;
+    }
+    if (source.nodeType !== 1) return;
+
+    var tag = source.tagName;
+    if (dropSubtree[tag]) return;
+    var destination = target;
+    if (allowed[tag]) {
+      destination = document.createElement(tag.toLowerCase());
+      if (tag === 'TD' || tag === 'TH') {
+        ['colspan', 'rowspan'].forEach(function(name) {
+          var value = parseInt(source.getAttribute(name), 10);
+          if (value >= 1 && value <= 100) destination.setAttribute(name, String(value));
+        });
+      }
+      target.appendChild(destination);
+    }
+    for (var i = 0; i < source.childNodes.length; i++) {
+      copyNode(source.childNodes[i], destination);
+    }
+  }
+
+  var safeRoot = document.createElement('div');
+  for (var i = 0; i < template.content.childNodes.length; i++) {
+    copyNode(template.content.childNodes[i], safeRoot);
+  }
+  return safeRoot.innerHTML;
 }
 
 // ========================================

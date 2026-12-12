@@ -54,6 +54,9 @@ function resolveUser_(token) {
 function requireUser_(token) {
   const user = resolveUser_(token);
   if (!user) throw new AppError_('ログインしてください', 'UNAUTHENTICATED');
+  if (user.method === 'password' && user.mustChangePassword) {
+    throw new AppError_('新しいパスワードを設定してください', 'PASSWORD_CHANGE_REQUIRED');
+  }
   return user.employee;
 }
 

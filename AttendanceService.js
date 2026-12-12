@@ -274,8 +274,9 @@ function updateAttendanceManual_(editor, data) {
   return withLock_(function() {
     const cols = COLUMNS.ATTENDANCE;
     const existing = findAttendance_(target.id, date);
-    const pattern = getWorkPattern_(target.workPatternId);
     const now = formatDateTime_(new Date());
+    const sheetId = getSheet_(SHEET_NAMES.ATTENDANCE).getSheetId();
+    const audit = { employeeId: target.id, date: date, editorId: editor.id, reason: reason, timestamp: now };
 
     if (existing) {
       const breakMinutes = hasBreak ? breakInput : existing.breakMinutes;
@@ -288,7 +289,6 @@ function updateAttendanceManual_(editor, data) {
       applyTimesToRow_(row, existing, times, existing.workType);
       row[cols.PUNCH_METHOD] = '手動';
       row[cols.UPDATED_AT] = now;
-      writeRow_(SHEET_NAMES.ATTENDANCE, existing.rowIndex, row);
 
       const changes = [
         ['出勤', existing.clockIn, clockIn],
@@ -296,10 +296,26 @@ function updateAttendanceManual_(editor, data) {
         ['休憩(分)', existing.breakMinutes, breakMinutes],
         ['備考', existing.note, note === undefined ? existing.note : note]
       ].filter(function(c) { return String(c[1]) !== String(c[2]); });
-      appendAuditLog_(existing.recordId, target.id, date, editor.id, changes, reason);
+      // 既存の識別子、日付、勤務形態や数式など、手修正の対象外のセルをそのまま残す。
+      const columnsToUpdate = [
+        [cols.CLOCK_IN, cols.BREAK_MINUTES],
+        [cols.ACTUAL_HOURS, cols.HOLIDAY_HOURS],
+        [note === undefined ? cols.PUNCH_METHOD : cols.NOTE, cols.UPDATED_AT]
+      ];
+      const requests = columnsToUpdate.map(function([firstColumn, lastColumn]) {
+        return {
+          updateCells: {
+            start: { sheetId: sheetId, rowIndex: existing.rowIndex - 1, columnIndex: firstColumn },
+            rows: [attendanceSheetRow_(row.slice(firstColumn, lastColumn + 1))],
+            fields: 'userEnteredValue'
+          }
+        };
+      });
+      saveManualAttendance_(requests, audit, existing.recordId, changes);
       return { recordId: existing.recordId, created: false };
     }
 
+    const pattern = getWorkPattern_(target.workPatternId);
     const breakMinutes = hasBreak ? breakInput : (pattern ? pattern.breakMinutes : 60);
     const times = computeAttendanceTimes_(target, clockIn, clockOut, breakMinutes, 0, 0);
     const workType = isWorkingDay_(date) ? WORK_TYPES.NORMAL : WORK_TYPES.HOLIDAY_WORK;
@@ -320,19 +336,51 @@ function updateAttendanceManual_(editor, data) {
       now
     ];
     applyTimesToRow_(row, null, times, workType);
-    appendRow_(SHEET_NAMES.ATTENDANCE, row);
-    appendAuditLog_(recordId, target.id, date, editor.id, [['新規作成', '', clockIn + '-' + clockOut]], reason);
+    saveManualAttendance_(
+      [appendAttendanceRowsRequest_(sheetId, [row])],
+      audit,
+      recordId,
+      [['新規作成', '', clockIn + '-' + clockOut]]
+    );
     return { recordId: recordId, created: true };
   });
 }
 
-/** 勤怠修正履歴に追記する（修正前の値を残し、改ざんを追跡できるようにする） */
-function appendAuditLog_(recordId, employeeId, date, editorId, changes, reason) {
-  if (!changes || changes.length === 0) return;
-  const sheet = ensureSheet_(SHEET_NAMES.AUDIT_LOG, SHEET_HEADERS.AUDIT_LOG);
-  const timestamp = formatDateTime_(new Date());
-  const rows = changes.map(function(c) {
-    return [timestamp, recordId, employeeId, date, editorId, c[0], String(c[1]), String(c[2]), reason || ''];
-  });
-  sheet.getRange(sheet.getLastRow() + 1, 1, rows.length, rows[0].length).setValues(rows);
+/** 勤怠の書き込みと対応する変更履歴を同じ一括リクエストで確定する。 */
+function saveManualAttendance_(requests, audit, recordId, changes) {
+  if (changes.length > 0) {
+    const auditSheet = ensureSheet_(SHEET_NAMES.AUDIT_LOG, SHEET_HEADERS.AUDIT_LOG);
+    const rows = changes.map(function([field, before, after]) {
+      return [
+        audit.timestamp, recordId, audit.employeeId, audit.date, audit.editorId,
+        field, String(before), String(after), audit.reason
+      ];
+    });
+    requests.push(appendAttendanceRowsRequest_(auditSheet.getSheetId(), rows));
+    // 履歴シートを新規作成した場合に、Sheets API からも参照できるようにする。
+    SpreadsheetApp.flush();
+  }
+  Sheets.Spreadsheets.batchUpdate({ requests: requests }, getSpreadsheet_().getId());
+  invalidateSheet_(SHEET_NAMES.ATTENDANCE);
+  if (changes.length > 0) invalidateSheet_(SHEET_NAMES.AUDIT_LOG);
+}
+
+function appendAttendanceRowsRequest_(sheetId, rows) {
+  return {
+    appendCells: {
+      sheetId: sheetId,
+      rows: rows.map(attendanceSheetRow_),
+      fields: 'userEnteredValue'
+    }
+  };
+}
+
+function attendanceSheetRow_(row) {
+  return {
+    values: row.map(function(value) {
+      if (value === '' || value === undefined || value === null) return {};
+      if (typeof value === 'number') return { userEnteredValue: { numberValue: value } };
+      return { userEnteredValue: { stringValue: String(value) } };
+    })
+  };
 }

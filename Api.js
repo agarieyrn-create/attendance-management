@@ -230,6 +230,15 @@ function apiGetDocument(token, docId) {
     requireUser_(token);
     const doc = getDocumentById_(docId);
     if (!doc) throw new AppError_('ドキュメントが見つかりません', 'NOT_FOUND');
+    if (typeof doc.content === 'string') {
+      return {
+        id: doc.id,
+        title: doc.title,
+        description: doc.description || '',
+        content: doc.content,
+        updatedAt: formatDateTime_(doc.updatedAt)
+      };
+    }
     if (!/^https:\/\/docs\.google\.com\//.test(doc.url)) {
       throw new AppError_('ドキュメントのURLが未設定です', 'NOT_FOUND');
     }

@@ -115,6 +115,39 @@ test('パスワード変更・リセットで古いセッションは無効に�
   assert.equal(relogin.data.mustChangePassword, true);
 });
 
+test('一時パスワードは変更前の業務操作を拒否し、ログアウトと変更後の利用を許可する', () => {
+  const env = setup();
+  const adminToken = login(env, 'EMP001', 'admin-pass-1');
+  const reset = plain(env.context.apiResetPassword(adminToken, 'EMP003'));
+  assert.equal(reset.success, true);
+
+  const temporaryLogin = plain(env.context.apiLogin('EMP003', reset.data.temporaryPassword));
+  assert.equal(temporaryLogin.success, true);
+  assert.equal(temporaryLogin.data.mustChangePassword, true);
+  const forcedToken = temporaryLogin.data.token;
+  assert.equal(plain(env.context.apiGetSession(forcedToken)).data.mustChangePassword, true, '一時パスワード状態でもセッションを維持する');
+  assert.equal(plain(env.context.apiClockIn(forcedToken, '')).errorCode, 'PASSWORD_CHANGE_REQUIRED');
+  assert.equal(plain(env.context.apiCreateLeaveRequest(forcedToken, {})).errorCode, 'PASSWORD_CHANGE_REQUIRED');
+
+  const changed = plain(env.context.apiChangePassword(forcedToken, reset.data.temporaryPassword, 'employee-new-1'));
+  assert.equal(changed.success, true, changed.message);
+  assert.equal(plain(env.context.apiGetSession(forcedToken)).data, null, '変更前のセッションを無効にする');
+  const activeToken = changed.data.token;
+  assert.equal(plain(env.context.apiGetSession(activeToken)).data.mustChangePassword, false);
+  assert.equal(plain(env.context.apiClockIn(activeToken, '')).success, true, '変更後は通常の業務操作ができる');
+  assert.equal(plain(env.context.apiLogout(activeToken)).success, true);
+  assert.equal(plain(env.context.apiGetSession(activeToken)).data, null, '通常セッションをログアウトできる');
+
+  const anotherReset = plain(env.context.apiResetPassword(adminToken, 'EMP004'));
+  const logoutLogin = plain(env.context.apiLogin('EMP004', anotherReset.data.temporaryPassword));
+  assert.equal(logoutLogin.data.mustChangePassword, true);
+  assert.equal(plain(env.context.apiLogout(logoutLogin.data.token)).success, true, '変更を完了する前でもログアウトできる');
+  assert.equal(plain(env.context.apiGetSession(logoutLogin.data.token)).data, null);
+
+  env.setActiveUser('user4@example.com');
+  assert.equal(plain(env.context.apiClockIn(null, '')).success, true, 'Google 認証は一時パスワード変更要求の影響を受けない');
+});
+
 // ========================================
 // 打刻
 // ========================================
@@ -199,6 +232,58 @@ test('手修正: 本人と管理者のみ・休憩0分・変更履歴', () => {
   assert.equal(plain(env.context.apiUpdateAttendance(userToken, {
     date: '2025/11/20', clockIn: '9時', clockOut: '18:00'
   })).errorCode, 'INVALID_INPUT');
+});
+
+test('手修正: 新規保存で履歴書き込みが失敗した場合は両方未変更となり、再試行できる', () => {
+  const env = setup('2025-11-25T20:00');
+  const token = login(env, 'EMP003', 'user-pass-1');
+  const input = { date: '2025/11/25', clockIn: '09:00', clockOut: '18:00', breakMinutes: 60, reason: '打刻忘れ' };
+  const beforeAttendance = plain(env.sheet('勤怠記録').rows());
+  env.failNextBatchUpdateForSheet('勤怠修正履歴');
+
+  const failed = plain(env.context.apiUpdateAttendance(token, input));
+  assert.equal(failed.errorCode, 'SERVER_ERROR');
+  assert.deepEqual(plain(env.sheet('勤怠記録').rows()), beforeAttendance, '履歴要求の失敗時は新規勤怠行も作られない');
+  assert.deepEqual(plain(env.sheet('勤怠修正履歴').rows()), [], '失敗時に監査履歴は残らない');
+
+  const retried = plain(env.context.apiUpdateAttendance(token, input));
+  assert.equal(retried.success, true, retried.message);
+  assert.equal(env.sheet('勤怠記録').rows().length, 1);
+  const auditRows = plain(env.sheet('勤怠修正履歴').rows());
+  assert.equal(auditRows.length, 1);
+  assert.equal(auditRows[0][1], retried.data.recordId);
+
+  const repeated = plain(env.context.apiUpdateAttendance(token, input));
+  assert.equal(repeated.success, true);
+  assert.equal(repeated.data.recordId, retried.data.recordId);
+  assert.equal(env.sheet('勤怠記録').rows().length, 1);
+  assert.deepEqual(plain(env.sheet('勤怠修正履歴').rows()), auditRows);
+});
+
+test('手修正: 既存行の更新と履歴書き込みは失敗時にどちらも未変更となり、再試行できる', () => {
+  const sheets = baseSheets();
+  sheets['勤怠記録'].push(attendanceRow('ATT-EXISTING', 'EMP003', '2025/11/25', '09:00', '', '', ''));
+  const env = setup('2025-11-25T20:00', { sheets });
+  const token = login(env, 'EMP003', 'user-pass-1');
+  const input = { date: '2025/11/25', clockIn: '09:15', clockOut: '18:15', breakMinutes: 45, reason: '時刻訂正' };
+  const beforeAttendance = plain(env.sheet('勤怠記録').rows());
+  for (const sheetName of ['勤怠修正履歴', '勤怠記録']) {
+    env.failNextBatchUpdateForSheet(sheetName);
+    const failed = plain(env.context.apiUpdateAttendance(token, input));
+    assert.equal(failed.errorCode, 'SERVER_ERROR');
+    assert.deepEqual(plain(env.sheet('勤怠記録').rows()), beforeAttendance);
+    assert.deepEqual(plain(env.sheet('勤怠修正履歴').rows()), []);
+  }
+
+  const retried = plain(env.context.apiUpdateAttendance(token, input));
+  assert.equal(retried.success, true, retried.message);
+  const row = env.sheet('勤怠記録').rows()[0];
+  assert.equal(row[3], '09:15');
+  assert.equal(row[4], '18:15');
+  assert.equal(row[5], 45);
+  assert.deepEqual(row.slice(0, 3), beforeAttendance[0].slice(0, 3));
+  assert.deepEqual(row.slice(6, 9), beforeAttendance[0].slice(6, 9));
+  assert.ok(env.sheet('勤怠修正履歴').rows().some((auditRow) => auditRow[1] === 'ATT-EXISTING'));
 });
 
 // ========================================
@@ -407,4 +492,25 @@ test('ドキュメント: Google ドキュメント以外の URL は返さない
   const token = login(env, 'EMP003', 'user-pass-1');
   assert.equal(plain(env.context.apiGetDocument(token, 'work-rules')).data.url, 'https://docs.google.com/document/d/abc/edit');
   assert.equal(plain(env.context.apiGetDocument(token, 'bad')).errorCode, 'NOT_FOUND');
+});
+
+test('ドキュメント: 旧形式の本文と更新日を維持し、ログイン後に本文を返す', () => {
+  const sheets = baseSheets();
+  const html = '<h2>既存の就業規則</h2><p>保存済みの本文</p>';
+  sheets['ドキュメント'] = [
+    ['ID', 'タイトル', 'コンテンツ', '最終更新日'],
+    ['work-rules', '就業規則', html, '']
+  ];
+  const env = setup(null, { sheets });
+  env.sheet('ドキュメント').getRange(2, 4).setValue(new env.context.Date('2025-01-15T00:00:00+09:00'));
+  const before = plain(env.sheet('ドキュメント').rows());
+  assert.doesNotThrow(() => env.context.setupDocumentSheet_());
+  assert.deepEqual(plain(env.sheet('ドキュメント').rows()), before);
+
+  assert.equal(plain(env.context.apiGetDocument(null, 'work-rules')).errorCode, 'UNAUTHENTICATED');
+  const token = login(env, 'EMP003', 'user-pass-1');
+  const result = plain(env.context.apiGetDocument(token, 'work-rules'));
+  assert.equal(result.success, true);
+  assert.equal(result.data.content, html);
+  assert.match(result.data.updatedAt, /^2025\/01\/15/);
 });

@@ -12,10 +12,11 @@ function getAllDocuments_() {
   
   var data = sheet.getDataRange().getValues();
   if (data.length < 2) return [];
+  var legacy = isLegacyDocumentSheet_(data[0]);
   
   var documents = [];
   for (var i = 1; i < data.length; i++) {
-    var doc = rowToDocument_(data[i]);
+    var doc = rowToDocument_(data[i], legacy);
     if (doc) documents.push(doc);
   }
   return documents;
@@ -29,9 +30,10 @@ function getDocumentById_(docId) {
   if (!sheet) return null;
   
   var data = sheet.getDataRange().getValues();
+  var legacy = isLegacyDocumentSheet_(data[0] || []);
   for (var i = 1; i < data.length; i++) {
     if (sameId_(data[i][0], docId)) {
-      return rowToDocument_(data[i]);
+      return rowToDocument_(data[i], legacy);
     }
   }
   return null;
@@ -41,8 +43,18 @@ function getDocumentById_(docId) {
  * 行データをドキュメントオブジェクトに変換
  * カラム: ID, タイトル, 説明, GoogleドキュメントURL, 最終更新日
  */
-function rowToDocument_(row) {
+function rowToDocument_(row, legacy) {
   if (!row || !row[0]) return null;
+  if (legacy) {
+    return {
+      id: row[0],
+      title: row[1],
+      description: '',
+      content: String(row[2] || ''),
+      url: '',
+      updatedAt: row[3] || ''
+    };
+  }
   return {
     id: row[0],
     title: row[1],
@@ -50,6 +62,15 @@ function rowToDocument_(row) {
     url: row[3] || '',
     updatedAt: row[4] || ''
   };
+}
+
+function isLegacyDocumentSheet_(header) {
+  return header[2] === 'コンテンツ' && header[3] === '最終更新日';
+}
+
+function hasDocumentUrl_(value) {
+  return typeof value === 'string' && value.indexOf('/document/d/') > 0 &&
+    value.indexOf('PLACEHOLDER') === -1;
 }
 
 /**
@@ -61,12 +82,12 @@ function setupDocumentSheet_() {
   
   // 既に存在する場合はスキップ
   if (sheet) {
-    // URLが空または無効（旧フォーマットのHTMLが入っている場合も含む）なドキュメントがないかチェック
     var data = sheet.getDataRange().getValues();
+    // 旧形式の4列目は更新日。URLで上書きせず、保存済みの本文を利用する。
+    if (isLegacyDocumentSheet_(data[0] || [])) return;
     var hasEmptyUrl = false;
     for (var i = 1; i < data.length; i++) {
-      var url = data[i][3] || '';
-      if (!url || url.indexOf('/document/d/') === -1) { hasEmptyUrl = true; break; }
+      if (!hasDocumentUrl_(data[i][3])) { hasEmptyUrl = true; break; }
     }
     if (!hasEmptyUrl) return;
     // URL不足分があればGoogleドキュメント作成へ
@@ -125,17 +146,15 @@ function createGoogleDocuments_() {
   if (!sheet) return;
   
   var data = sheet.getDataRange().getValues();
-  if (data.length < 2) return;
+  if (data.length < 2 || isLegacyDocumentSheet_(data[0])) return;
   
   var updated = false;
   
   for (var i = 1; i < data.length; i++) {
     var docId = data[i][0];
     var title = data[i][1];
-    var url = data[i][3] || '';
-    
     // 既に有効なURLがある場合はスキップ（プレースホルダーでないかチェック）
-    if (url && url.indexOf('PLACEHOLDER') === -1 && url.indexOf('/document/d/') > 0) continue;
+    if (hasDocumentUrl_(data[i][3])) continue;
     
     // Googleドキュメントを作成
     var doc = createDocumentContent_(docId, title);

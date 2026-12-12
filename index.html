@@ -207,6 +207,7 @@
                     <th>実働</th>
                     <th>所定外残業</th>
                     <th>備考</th>
+                    <th>修正</th>
                   </tr>
                 </thead>
                 <tbody id="attendance-body">
@@ -725,6 +726,48 @@
         <div class="modal-footer">
           <button type="button" class="btn btn-outline" data-close="password-modal">キャンセル</button>
           <button type="submit" class="btn btn-primary"><i class="fas fa-save"></i> 変更する</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- 勤怠修正モーダル（打刻忘れ・打刻ミスの修正。修正履歴に理由が残る） -->
+  <div id="attendance-edit-modal" class="modal">
+    <div class="modal-content">
+      <div class="modal-header">
+        <h3>勤怠を修正</h3>
+        <button class="modal-close" data-close="attendance-edit-modal">&times;</button>
+      </div>
+      <form id="attendance-edit-form">
+        <div class="modal-body">
+          <p class="form-hint" id="attendance-edit-date-label"></p>
+          <input type="hidden" id="attendance-edit-date">
+          <div class="form-row">
+            <div class="form-group">
+              <label for="attendance-edit-in">出勤</label>
+              <input type="time" id="attendance-edit-in" class="form-control" required>
+            </div>
+            <div class="form-group">
+              <label for="attendance-edit-out">退勤</label>
+              <input type="time" id="attendance-edit-out" class="form-control" required>
+            </div>
+          </div>
+          <div class="form-group">
+            <label for="attendance-edit-break">休憩（分）</label>
+            <input type="number" id="attendance-edit-break" class="form-control" min="0" max="1440" step="1" placeholder="空欄なら自動計算">
+          </div>
+          <div class="form-group">
+            <label for="attendance-edit-note">備考</label>
+            <input type="text" id="attendance-edit-note" class="form-control" maxlength="200">
+          </div>
+          <div class="form-group">
+            <label for="attendance-edit-reason">修正理由（必須）</label>
+            <input type="text" id="attendance-edit-reason" class="form-control" maxlength="200" required placeholder="例：退勤の打刻忘れ">
+          </div>
+        </div>
+        <div class="modal-footer">
+          <button type="button" class="btn btn-outline" data-close="attendance-edit-modal">キャンセル</button>
+          <button type="submit" class="btn btn-primary"><i class="fas fa-save"></i> 保存する</button>
         </div>
       </form>
     </div>
