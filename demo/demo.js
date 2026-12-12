@@ -118,8 +118,10 @@
       });
       box.appendChild(btn);
     });
-    var pw = el('p', 'demo-accounts-pw');
-    pw.textContent = 'パスワードを入力する場合：' + server.accounts.map(function (a) { return a.id + ' / ' + a.password; }).join('、');
+    // 手入力用のパスワードは、開いたときだけ見せる
+    var pw = el('details', 'demo-accounts-pw');
+    pw.appendChild(el('summary', '', 'パスワードを手入力する場合'));
+    pw.appendChild(el('p', '', server.accounts.map(function (a) { return a.id + ' / ' + a.password; }).join('、')));
     box.appendChild(pw);
     form.parentNode.insertBefore(box, form);
   }

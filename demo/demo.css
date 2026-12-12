@@ -80,6 +80,8 @@ body.has-demo-bar .login-container { min-height: calc(100vh - var(--demo-bar-h, 
 .demo-account-name { font-weight: 700; font-size: 14px; color: #111827; }
 .demo-account-note { font-size: 12px; color: #6b7280; }
 .demo-accounts-pw { margin: 4px 0 0; font-size: 11px; color: #6b7280; word-break: break-all; }
+.demo-accounts-pw summary { cursor: pointer; }
+.demo-accounts-pw p { margin: 4px 0 0; }
 
 @media (max-width: 600px) {
   .demo-bar { font-size: 12px; justify-content: space-between; padding: 6px 10px; }
