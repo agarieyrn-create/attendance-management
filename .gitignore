@@ -26,3 +26,6 @@ temp/
 
 # Node.js (tests)
 node_modules/
+
+# Demo build output
+demo/dist/

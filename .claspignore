@@ -4,5 +4,6 @@
 !appsscript.json
 !.clasp.json
 tests/**
+demo/**
 node_modules/**
 .github/**
