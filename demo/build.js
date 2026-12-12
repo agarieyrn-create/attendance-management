@@ -100,6 +100,7 @@ function buildIndex() {
   html = html.replace('<title>勤怠管理システム</title>', [
     '<title>勤怠管理システム（デモ）｜架空の会社のサンプル</title>',
     '  <meta name="robots" content="noindex,nofollow">',
+    '  <link rel="icon" href="data:,">',
     '  <meta name="description" content="Google Apps Script で作った勤怠管理システムのデモです。架空のデータで、打刻・勤怠修正・休暇申請と承認・36協定のチェックを試せます。">'
   ].join('\n'));
   if (html.includes('<?')) throw new Error('テンプレートの置き換え漏れがあります');

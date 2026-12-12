@@ -113,6 +113,8 @@
         document.getElementById('login-password').value = a.password;
         if (form.requestSubmit) form.requestSubmit();
         else form.dispatchEvent(new Event('submit', { cancelable: true }));
+        // 送信時に読み取り済みなので、入力欄には残さない
+        document.getElementById('login-password').value = '';
       });
       box.appendChild(btn);
     });
